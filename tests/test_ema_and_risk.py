@@ -58,3 +58,42 @@ def test_liq_alert_fires_when_close():
     assert risk_guard.liq_alert(100.0, 90.0, warn_distance_pct=0.15) is not None
     # 距强平 50% > 15% → 无告警
     assert risk_guard.liq_alert(100.0, 50.0, warn_distance_pct=0.15) is None
+
+
+# ── U 本位真 NAV(统一账户 perp_av + free spot,坑#4 杠杆记账命门) ──
+from exchange.hl_account import HyperliquidAccountClient
+
+
+def _acct():
+    return HyperliquidAccountClient(info=None, account_address="0xtest")
+
+
+def _spot(total, hold):
+    return {"balances": [{"coin": "USDC", "total": str(total), "hold": str(hold)}]}
+
+
+def test_equity_nav_partial_deployment_not_halved():
+    # 半仓:perp accountValue(49.84)漏掉未质押 free spot → 必须补回,真 NAV≈99.4(非腰斩 49.84)
+    st = {"marginSummary": {"accountValue": "49.84281"}}
+    spot = _spot(99.443043, 49.88871)  # free = 49.55433
+    nav = _acct().equity_nav(st, spot)
+    assert nav == pytest.approx(49.84281 + 49.55433, abs=1e-5)
+    assert nav > 99.0  # 关键:不是 balances() 会给的腰斩 49.84
+
+
+def test_equity_nav_flat_all_free_spot():
+    # FLAT:无 perp 仓 → perp_av=0,NAV 全来自 free spot
+    st = {"marginSummary": {"accountValue": "0.0"}}
+    assert _acct().equity_nav(st, _spot(99.80, 0.0)) == pytest.approx(99.80)
+
+
+def test_equity_nav_full_deployment_free_zero():
+    # 满仓 2x:全质押 → free≈0,NAV=perp_av(与 balances 口径一致,无重复计)
+    st = {"marginSummary": {"accountValue": "99.6359"}}
+    assert _acct().equity_nav(st, _spot(99.6359, 99.6359)) == pytest.approx(99.6359)
+
+
+def test_equity_nav_pure_perp_no_spot():
+    # 纯永续账户(非统一):无 spot USDC → 退化为 perp accountValue,不破坏蓝本口径
+    st = {"marginSummary": {"accountValue": "150.0"}}
+    assert _acct().equity_nav(st, {"balances": []}) == pytest.approx(150.0)

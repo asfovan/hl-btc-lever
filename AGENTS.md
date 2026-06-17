@@ -1,10 +1,11 @@
 # AGENTS.md — hl-btc-lever 规则与现状（Claude Code / Codex 共用）
 
 > 唯一权威规则源。开始任何任务前先读本文件。规则变更改这里（未来拆分则改 `rules/*.md`）。
-> 本仓 2026-06-13 建仓;P0 三 gate 已核实(`docs/p0-gate-findings.md`);**2026-06-17 引擎已实现**——
+> 本仓 2026-06-13 建仓;P0 三 gate 已核实(`docs/p0-gate-findings.md`);引擎 2026-06-17 实现——
 > `exchange/` 复用 hl-alpha 纯永续层,`strategy/`(V-D 状态机/再平衡/日线EMA21)+ `bot/`(状态机引擎/
-> FSM 持久化/强平校验/U本位日报)新写,pytest 30 全绿、report_only 对真实 HL 只读链路冒烟通过。
-> **当前姿态 = report_only(`execution_target: none`),未实弹下单。**
+> FSM 持久化/强平校验/U本位日报)新写。**2026-06-17 实弹三路径验收通过**(撤退→买回 2x→1h 再平衡 各一次
+> + 逐笔对账,$100 灰度账户;验收捕获并修复 3 个命门 bug,见 §7.4),pytest 34 全绿。
+> **当前姿态 = `execution_target: mainnet`,账户 FLAT(零敞口),cron 待最终上线**(接线就绪见 §7.2)。
 > **本仓是独立项目;上线生产后由一个专属 LIVE AGENT 负责维护**(与其余 HL bot 各自独立、互不耦合)。
 
 ## 1. 项目是什么（多仓架构中的位置）
@@ -103,12 +104,73 @@ EMA 是递推的,带洞序列会把旧状态「焊」到当前价上 → **日�
 虚抬 7.4×,杠杆记账 bug 是本类策略头号暗坑;V-D 长仓引擎与 v1 零成本对账到 1e-14 才捕获修复)。
 改下单/再平衡/撤单语义后,对照蓝本 + hl-alpha 同名测试确认语义没漂。
 
-## 7. 生产环境运维（实盘上线后填）
+## 7. 生产环境运维（实盘上线后必读）
 
-> 本节待 bot 上线后按实际接线补齐(参考蓝本 `docs/vps-runtime-architecture.md` + hl-alpha AGENTS §7):
-> songshu cron(no_agent)定时跑 `scripts/run_*.sh`(flock 防重叠)、stdout 转发 Telegram、统一账户
-> 余额口径、强平距离告警、U 本位日报。**专属 LIVE AGENT 维护本腿账户,与其余 HL bot 账户隔离。**
-> **避顶纪律必须写入本节运维规程**:接近牛顶人工关停本账户是生存前提(策略档 §7.4),非可选。
+> **2026-06-17 实弹三路径验收通过**(撤退→买回 2x→1h 再平衡 各一次,逐笔对账平,$100 灰度账户)。
+> 验收期捕获并修复 3 个实盘命门 bug(见 §7.4)。**专属 LIVE AGENT 维护本腿账户,与其余 HL bot 账户隔离。**
+
+### 7.1 避顶纪律(🔴 生存前提,非可选)
+
+V-D 深熊里也会回撤 **−49%**(策略档 §7.4:"少还一半"不是"不还"),且全部回测数字建立在 **2023 周期底
+入场一条轨迹**——**牛顶入场 + 无反弹熊会惨得多**(策略档 §4.4 死角)。bot **不自动判顶**,生存全靠人工:
+
+- **接近牛顶 → 人工关停本杠杆腿账户**(停 cron 见 §7.5;囤币腿照常吃熊,关停只作用于本账户)。
+- 关停判据是主观的(前高/极端涨幅/宏观),**宁可早撤**:踏空牛尾 ≪ 牛顶 2x 死扛深熊。
+- 强平距离告警(`risk_guard.liq_alert`,2x 正常离强平 ~49.4%)只是兜底;**真风险是单根闪崩 + 牛顶死扛,
+  告警救不了**。避顶是第一道也是唯一主动防线。
+
+### 7.2 cron 接线(songshu 网关,no_agent)
+
+- 生产由 **1 个 songshu cronjob(no_agent 模式)** 驱动,每 15m 跑一次,stdout 逐字转发 Telegram:
+  - 调度 `*/15 * * * *`;wrapper `~/.songshu/scripts/hl_btc_lever_state_engine.sh`,内部
+    `exec` 本仓 `scripts/run_state_engine.sh --execute`(`--execute` + config `execution_target: mainnet`
+    才真下单;repo 脚本带 **flock 防重叠锁**,逐币拉 K/429 退避单轮可能超周期,拿不到锁就跳过本 tick)。
+  - **1h 再平衡在引擎内按时刻自判**(`period_key`),不需单独 cron;每 15m tick 内 LEVERED 态到 1h
+    边界才调仓。
+- ⚠️ wrapper 必须放在 songshu 能找到的 scripts 目录(本机 = `~/.songshu/scripts/`,与 hl-alpha wrapper
+  同级);job 的 `script` 字段填 wrapper **绝对路径**。
+- **启用命令**(songshu 自身的 `create_job` 负责生成 id/next_run_at/schedule_display,**勿手编
+  `~/.songshu/cron/jobs.json`**):
+  ```
+  cronjob(action=create, no_agent=True, schedule="*/15 * * * *",
+          script="/home/asfos/.songshu/scripts/hl_btc_lever_state_engine.sh",
+          name="hl-btc-lever-state-engine", deliver=<Telegram 频道>)
+  ```
+- **关停 = 删除/禁用该 job**(避顶或异常时,见 §7.5);本腿 FLAT 态零敞口,停 cron 不留裸仓。
+
+### 7.3 余额口径 = Unified Account(U 本位 NAV 命门,改 `equity_nav`/`balances` 前必读)
+
+实盘账户启用 **HL Unified Account**:spot USDC 直接充当永续保证金,开仓只把**所需保证金**从 spot
+锁住(hold),其余 free spot USDC 留在 spot 侧、**不计入 perp `accountValue`**。故:
+
+- **真 NAV = `exchange/hl_account.equity_nav()` = perp `accountValue`(含已质押保证金+全部浮盈)+ 未质押
+  free spot USDC**。覆盖 FLAT / 满仓 2x / 半仓 / 纯永续 四情形无重复计。
+- ❌ **不能直接用 `balances()['account_value']`**(= 裸 perp `accountValue`):仓位偏离 2x 时(恰是再平衡
+  要动作时)会**腰斩级低估 NAV**(实测半仓 49.84 vs 真 99.40)→ 再平衡按错权益少算目标 → 失效。满仓 2x
+  全质押时两者恰好≈相等,**掩盖此 bug**(故 report_only 满仓看着对、半仓才暴露,务必用 `equity_nav`)。
+- **铁律**:NAV/定仓基数口径漂移必须测试守住(`tests/test_ema_and_risk.py::test_equity_nav_*` 四情形)。
+  动 `equity_nav` 必同步改测试 + 跑全量 pytest 全绿。
+
+### 7.4 实弹验收捕获的 3 个 bug(2026-06-17,改下单/会计代码前必读)
+
+1. **下单 size 未按 szDecimals 取整 → SDK 直接拒单**(每一单都会挂):`_execute` 计算的 size
+   (`L·equity/price`、再平衡 delta)必须经 `exchange_rules.floor_to_step` 取整,且名义额 < HL $10 下限
+   要跳过(碎单免调,避免拒单崩 cron)。已修。
+2. **`exchange_rules.py` 顶层 `import strategy.order_plan` 缺失**(蓝本模块未随 `exchange/` 迁入)→
+   一 import 取整原语就 `ModuleNotFoundError`。已改 `TYPE_CHECKING` 惰性导入(本腿不用 OrderPlan 归一化)。
+3. **U 本位 NAV 腰斩低估**(§7.3,头号暗坑,坑#4)→ 已新增 `equity_nav` 并接入引擎。已修。
+
+> 三者均 report_only 看不出(满仓 2x 下 NAV 口径恰好对、size 在 report 里不下单),**只有实弹半仓才暴露**
+> ——这是 P3-P5 实弹验收不可省的原因。任何改下单/再平衡/会计的提交,重跑实弹冒烟三路径再上 cron。
+
+### 7.5 暂停/关停开新仓决策
+
+- **避顶关停 / 异常关停**:删除或禁用 §7.2 的 cronjob(`cronjob(action=delete/disable, job_id=...)`)。
+  本腿 FLAT 零敞口;若关停时正 LEVERED,按避顶意图**人工平仓持 U**(或等下一次撤退信号),**不留裸仓**。
+- **改实盘风控代码后**(杠杆/再平衡/强平/下单/会计/NAV 口径):先与用户对齐 → 改完补测试 → 全量 pytest
+  全绿 → 真账户只读验证 → **实弹冒烟三路径**(撤退/买回/再平衡 + 逐笔对账)→ 才接/恢复 cron。
+  **不擅自改完就接 cron。**
+- **切实盘开关** = `config.execution.execution_target: none → mainnet`(已切),单独提交。
 
 ## 8. 文档地图
 

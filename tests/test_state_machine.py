@@ -7,6 +7,7 @@
 import pytest
 
 from strategy.state_machine import decide, LEVERED, FLAT, HOLD, TO_FLAT, TO_LEVER
+from bot.state_engine import _cold_start_action
 
 PARAMS = dict(tp=0.04, sl=0.03, naked_stop=0.05)
 
@@ -91,3 +92,22 @@ def test_tp_and_sl_both_hit_still_lever():
     # 两出口同时满足(动作相同)→ TO_LEVER
     assert decide(FLAT, 96.0, 96.0, 200.0, flat_entry=100.0, flat_low=93.0,
                   lev_entry=None, **PARAMS) == TO_LEVER
+
+
+# ── 冷启动策略(无 store + 无持仓)──
+def test_cold_start_ema_conditional_enters_only_above_ema():
+    assert _cold_start_action("ema_conditional", FLAT, True, 101.0, 100.0) == TO_LEVER
+    assert _cold_start_action("ema_conditional", FLAT, True, 99.0, 100.0) is None
+
+
+def test_cold_start_requires_missing_store_and_flat():
+    assert _cold_start_action("ema_conditional", FLAT, False, 101.0, 100.0) is None
+    assert _cold_start_action("ema_conditional", LEVERED, True, 101.0, 100.0) is None
+
+
+def test_cold_start_ema_conditional_fail_closed_without_ema():
+    assert _cold_start_action("ema_conditional", FLAT, True, 101.0, None) is None
+
+
+def test_cold_start_always_levered_ignores_ema_gate():
+    assert _cold_start_action("always_levered", FLAT, True, 101.0, None) == TO_LEVER

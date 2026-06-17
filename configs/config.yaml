@@ -3,36 +3,58 @@
 
 # ── 策略参数(🔒 回测锁定,镜像 btc_const_leverage_strategy_locked.md §7.2) ──
 strategy:
-  leverage: 2.0              # 恒定杠杆 L(回测裁决:震荡 Pareto 完胜 2.5x、闪崩抗到 −45%)
-  tp: 0.04                   # FLAT 期 TP:自清仓价跌 4% 低位回补 → 直升 2x
-  sl: 0.03                   # FLAT 期 SL:自最低收盘反弹 3% 反转确认 → 直升 2x
-  naked_stop: 0.05           # LEVERED 续跌兜底:自进场价跌 5% → 全平持 U
-  rebalance_seconds: 3600    # LEVERED 态再平衡周期(1h;回测抗闪崩最稳档)
-  rebalance_band: 0.0        # 杠杆漂出 [L−band, L+band] 才调;0=忠实回测(每边界无条件调)
-  rebalance_min_change_usd: 0.0   # 调仓名义额下限(抑制碎单);0=忠实回测
-  ema_interval: "1d"         # 大周期 EMA21 周期(命门:日线少假跌破)
+  # 恒定杠杆 L(回测裁决:震荡 Pareto 完胜 2.5x、闪崩抗到 −45%)
+  leverage: 2.0
+  # FLAT 期 TP:自清仓价跌 4% 低位回补 → 直升 2x
+  tp: 0.04
+  # FLAT 期 SL:自最低收盘反弹 3% 反转确认 → 直升 2x
+  sl: 0.03
+  # LEVERED 续跌兜底:自进场价跌 5% → 全平持 U
+  naked_stop: 0.05
+  # LEVERED 态再平衡周期(1h;回测抗闪崩最稳档)
+  rebalance_seconds: 3600
+  # 杠杆漂出 [L−band, L+band] 才调;0=忠实回测(每边界无条件调)
+  rebalance_band: 0.0
+  # 调仓名义额下限(抑制碎单);0=忠实回测
+  rebalance_min_change_usd: 0.0
+  # 大周期 EMA21 周期(命门:日线少假跌破)
+  ema_interval: "1d"
   ema_period: 21
-  base_interval: "15m"       # 监控/执行粒度
-  mmr: 0.0125                # HL BTC Tier1 真实维持保证金率(P0 gate-1;<$150M=maxLev40→1/(2·40))
-  liq_warn_distance_pct: 0.15   # 距强平 <15% 告警(2x 正常离强平 ~49%,触此=深度异常)
-  klines_base_limit: 100     # 15m K 拉取条数(够算信号即可)
-  klines_ema_limit: 60       # 1d K 拉取条数(EMA21 预热 21+ 根)
-  dust_notional_usd: 1.0     # 名义 < 此值视为无仓(FLAT)
+  # 监控/执行粒度
+  base_interval: "15m"
+  # HL BTC Tier1 真实维持保证金率(P0 gate-1;<$150M=maxLev40→1/(2·40))
+  mmr: 0.0125
+  # 距强平 <15% 告警(2x 正常离强平 ~49%,触此=深度异常)
+  liq_warn_distance_pct: 0.15
+  # 15m K 拉取条数(够算信号即可)
+  klines_base_limit: 100
+  # 1d K 拉取条数(EMA21 预热 21+ 根)
+  klines_ema_limit: 60
+  # 名义 < 此值视为无仓(FLAT)
+  dust_notional_usd: 1.0
+  # 冷启动(无 store + 无持仓)入场态:ema_conditional=价≥日线EMA21 才开 2x、否则 FLAT 等再入场
+  # (更安全且贴合「涨势持2x/下跌撤退」本意);always_levered=无条件开 2x(忠实回测,下跌态会立即死扛)
+  cold_start: ema_conditional
 
-# ── 执行(默认 none = report_only 安全姿态;切 mainnet + --execute 才真下单)──
+# ── 执行(none = report_only 安全姿态;mainnet + --execute 才真下单)──
 execution:
-  execution_target: none     # none / mainnet
-  mainnet_env: configs/.env.mainnet   # HL agent wallet 凭据(从 hl-alpha 复用,不入库)
-  state_store: data/fsm_state.json    # FSM 锚点持久化
+  # none / mainnet
+  execution_target: mainnet
+  # HL agent wallet 凭据(从 hl-alpha 复用,不入库)
+  mainnet_env: configs/.env.mainnet
+  # FSM 锚点持久化
+  state_store: data/fsm_state.json
   db: data/trading.db
 
 # ── 机器级(非敏感,单一来源)──
 hyperliquid:
   base_url: "https://api.hyperliquid.xyz"
   timeout_seconds: 10
-  use_proxy: false           # WSL 实测可直连;需代理改 true
+  # WSL 实测可直连;需代理改 true
+  use_proxy: false
 
 scan:
   kline_cache:
     enabled: true
-    dir: data/cache/klines    # K 线缓存(五道防线,见 exchange/hl_info.py)
+    # K 线缓存(五道防线,见 exchange/hl_info.py)
+    dir: data/cache/klines

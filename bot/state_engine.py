@@ -55,6 +55,7 @@ def _strategy_params(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "klines_base_limit": int(s.get("klines_base_limit", 100)),
         "klines_ema_limit": int(s.get("klines_ema_limit", 60)),
         "dust_notional_usd": _f(s.get("dust_notional_usd"), 1.0),
+        "cold_start": str(s.get("cold_start", "ema_conditional")),
     }
 
 
@@ -64,6 +65,32 @@ def _closed_closes(klines):
     if len(closed) < 2:
         return None, None
     return _f(closed[-2][4]), _f(closed[-1][4])
+
+
+def _positive(x: Optional[float]) -> bool:
+    return x is not None and isinstance(x, (int, float)) and x == x and x > 0.0
+
+
+def _cold_start_action(mode: str, actual_state: str, store_missing: bool,
+                       close: Optional[float], daily_ema21: Optional[float]) -> Optional[str]:
+    """无 store + 无持仓的冷启动入场策略。
+
+    - ema_conditional:价 ≥ 日线 EMA21 才开 2x;否则保持 FLAT 等正常 TP/SL 再入场。
+    - always_levered:无条件开 2x(仍要求价格可用;EMA 缺失不阻断)。
+    - flat/none:显式保持 FLAT。
+    """
+    if not store_missing or actual_state != FLAT or not _positive(close):
+        return None
+    m = str(mode or "ema_conditional").lower()
+    if m == "always_levered":
+        return TO_LEVER
+    if m == "ema_conditional" and _positive(daily_ema21):
+        assert close is not None and daily_ema21 is not None
+        close_f = float(close)
+        ema_f = float(daily_ema21)
+        if close_f >= ema_f:
+            return TO_LEVER
+    return None
 
 
 def run_once(config_path: str = "configs/config.yaml", execute: bool = False) -> str:
@@ -95,8 +122,9 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
     # --- 实盘持仓 + 权益 ---
     st_raw = account.user_state()
     positions = account.positions(st_raw)
-    bal = account.balances(st_raw)
-    equity = _f(bal.get("account_value"))
+    # U 本位真 NAV:统一账户下 perp accountValue 漏掉未质押 free spot USDC,仓位偏离 2x 时会腰斩级
+    # 低估(坑#4)→ 用 equity_nav(perp_av + free spot)。FLAT/满仓/半仓/纯永续四情形均正确无重复计。
+    equity = account.equity_nav(st_raw)
     btc = next((q for q in positions if q.get("symbol") == SYMBOL), None)
     cur_notional = _f(btc.get("notional_usdt")) if btc else 0.0
     liq_price = _f(btc.get("liquidation_price")) if btc else 0.0
@@ -105,7 +133,9 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
 
     # --- 载入/初始化锚点 store(state=上次观测态,用于检测进场转移) ---
     store = StateStore(store_path)
-    fs = store.load() or FsmState(state=actual_state)
+    loaded_fs = store.load()
+    store_missing = loaded_fs is None
+    fs = loaded_fs or FsmState(state=actual_state)
     warnings = []
 
     # 进场转移检测 → 设锚
@@ -128,6 +158,10 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
     action = decide(actual_state, prev_close, close, d_ema,
                     flat_entry=fs.flat_entry, flat_low=fs.flat_low, lev_entry=fs.lev_entry,
                     tp=p["tp"], sl=p["sl"], naked_stop=p["naked_stop"])
+    cold_action = _cold_start_action(p["cold_start"], actual_state, store_missing, close, d_ema)
+    if action == HOLD and cold_action is not None:
+        action = cold_action
+        warnings.append(f"冷启动策略 {p['cold_start']} → 首次入场 2x")
 
     # --- 再平衡判定(仅 LEVERED 持仓;HOLD 时维持/恢复 2x 敞口) ---
     reb_note = ""
@@ -187,25 +221,38 @@ def _execute(info, creds, base_url, action, reb_plan, fs: FsmState, p, *, equity
     if warnings and any("fail-closed" in w for w in warnings):
         return "异常旗标存在 → 跳过执行(fail-closed)"
     from exchange.hl_exchange import HyperliquidExchangeClient
+    from exchange.exchange_rules import ExchangeRulesBook, floor_to_step, HL_MIN_NOTIONAL
     xchg = HyperliquidExchangeClient(creds, base_url)
+    # 下单 size 必须按 szDecimals 取整(SDK 对未取整 size 直接拒单);名义额须 ≥ HL $10 下限。
+    rules = ExchangeRulesBook(info.meta()).get(SYMBOL)
+    min_notional = float(HL_MIN_NOTIONAL)
+
+    def _round_sz(sz: float) -> float:
+        return float(floor_to_step(abs(sz), rules.step_size))
+
     L = p["leverage"]
     if action == TO_FLAT:
-        resp = xchg.market_close(SYMBOL)              # 全平持 U → FLAT
+        resp = xchg.market_close(SYMBOL)              # 全平持 U → FLAT(SDK 用实盘 szi,无需取整)
         fill = _f(resp.get("avgPrice")) or close or price
         fs.state = FLAT
         fs.flat_entry = fill
         fs.flat_low = fill
         return f"已全平 → FLAT(成交 {fill:.1f})"
     if action == TO_LEVER:
+        sz = _round_sz((L * equity) / price)
+        if sz * price < min_notional:
+            return f"买回名义 ${sz*price:.2f} < HL最小 ${min_notional:.0f} → 跳过(权益过小)"
         xchg.update_leverage(SYMBOL, int(round(L)))
-        sz = (L * equity) / price
         resp = xchg.market_open(SYMBOL, True, sz)     # 买回 2.0x → LEVERED
         fill = _f(resp.get("avgPrice")) or price
         fs.state = LEVERED
         fs.lev_entry = fill
-        return f"已买回 {L:.1f}x(名义 ~${L*equity:.0f},成交 {fill:.1f})"
+        return f"已买回 {L:.1f}x(名义 ~${sz*price:.0f},成交 {fill:.1f})"
     if reb_plan is not None:
-        side, sz, delta = reb_plan
+        side, raw_sz, delta = reb_plan
+        sz = _round_sz(raw_sz)
+        if sz * price < min_notional:                 # 碎单 < HL $10 → 免调(避免拒单崩 cron)
+            return f"再平衡名义 ${sz*price:.2f} < HL最小 ${min_notional:.0f} → 免调(碎单)"
         if side == "buy":
             if fs.lev_entry is None:                  # 初始/恢复开仓 → 同时设 lev_entry
                 xchg.update_leverage(SYMBOL, int(round(L)))

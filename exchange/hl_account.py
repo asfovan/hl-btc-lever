@@ -127,3 +127,21 @@ class HyperliquidAccountClient:
             "wallet": wallet if wallet > 0.0 else spot_usdc_free,
             "account_value": account_value if account_value > 0.0 else spot_usdc_free,
         }
+
+    def equity_nav(self, state: Optional[Dict[str, Any]] = None,
+                   spot_state: Optional[Dict[str, Any]] = None) -> float:
+        """U 本位真实 NAV(统一账户安全):perp marginSummary.accountValue + 未质押 free spot USDC。
+
+        命门(坑#4 杠杆记账):统一账户开仓只把所需保证金从 spot「锁住」(hold),其余 free spot
+        USDC 留在 spot 侧、**不计入 perp accountValue**。故 `balances()['account_value']`(=perp
+        accountValue)只在**满仓 2x 全质押**时≈真 NAV,**仓位偏离 2x(恰是再平衡要动作时)会少算 free
+        spot → NAV 腰斩级低估**(实测半仓 49.84 vs 真 99.40)。
+
+        本式 = perp_av(含已质押保证金 + 全部浮盈)+ spot_free(未质押余额),两者不相交、无重复计,
+        覆盖:FLAT(perp_av=0、全是 free spot)/ 满仓(全质押、free≈0)/ 半仓(各半)/ 纯永续账户
+        (free=0,退化为 perp_av)。
+        """
+        st = state if state is not None else self.user_state()
+        perp_av = _f((st.get("marginSummary") or {}).get("accountValue"))
+        spot_free = self.spot_usdc(spot_state).get("free", 0.0)
+        return perp_av + spot_free

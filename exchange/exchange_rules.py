@@ -14,9 +14,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from decimal import Decimal, ROUND_DOWN, ROUND_UP
-from typing import Any, Dict, List
+from typing import Any, Dict, List, TYPE_CHECKING
 
-from strategy.order_plan import OrderPlan
+if TYPE_CHECKING:  # OrderPlan 归一化(reanchor_to_fill/OrderPlanNormalizer)本腿未用;
+    from strategy.order_plan import OrderPlan  # 仅供类型标注,运行期不依赖(蓝本模块未随 exchange/ 迁入)
 
 # HL perp 价格小数位上限基数(spot 是 8;本 bot 只做 perp)。
 HL_PERP_MAX_DECIMALS = 6
