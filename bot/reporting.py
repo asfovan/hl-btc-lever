@@ -4,13 +4,47 @@
 """
 from __future__ import annotations
 
+import datetime as _dt
 from typing import Optional
 
-from strategy.state_machine import LEVERED, FLAT
+from strategy.state_machine import LEVERED
+
+SEP = "────────────"
 
 
 def _lev(notional: float, equity: float) -> float:
     return notional / equity if equity > 0 else 0.0
+
+
+def _money(v: Optional[float], decimals: int = 0) -> str:
+    if v is None:
+        return "—"
+    if decimals <= 0:
+        return f"${v:,.0f}"
+    return f"${v:,.{decimals}f}"
+
+
+def _pct(v: Optional[float], signed: bool = False) -> str:
+    if v is None:
+        return "—"
+    sign = "+" if signed and v >= 0 else ""
+    return f"{sign}{v * 100:.1f}%"
+
+
+def _hkt_stamp(dt_str: str) -> str:
+    """把 state_engine 的 `YYYY-mm-dd HH:MM:SS UTC` 转成 `HH:MM m.d HKT`。"""
+    try:
+        dt = _dt.datetime.strptime(dt_str, "%Y-%m-%d %H:%M:%S UTC").replace(tzinfo=_dt.timezone.utc)
+        hkt = dt.astimezone(_dt.timezone(_dt.timedelta(hours=8)))
+        return f"{hkt:%H:%M} {hkt.month}.{hkt.day} HKT"
+    except Exception:
+        return dt_str
+
+
+def _gap_to_line(close: float, line: Optional[float]) -> str:
+    if not line or close <= 0:
+        return "—"
+    return _pct((line / close) - 1.0, signed=True)
 
 
 def render_status(
@@ -34,27 +68,37 @@ def render_status(
     exec_note: str = "",
     warnings: Optional[list] = None,
 ) -> str:
-    lines = []
-    lines.append(f"[hl-btc-lever] {dt_str}  态={state}  动作={action}")
-    ema_s = f"{daily_ema21:.1f}" if daily_ema21 is not None else "None(未预热/缺失)"
-    lines.append(f"  BTC 收盘={close:.1f}  日线EMA21={ema_s}")
+    """渲染成 Telegram 友好的紧凑卡片。
+
+    参考 hl-alpha 扫描卡片风格:标题一行给时间/状态/动作,中间用分隔线,正文按信息块排列。
+    """
+    stamp = _hkt_stamp(dt_str)
+    cur_lev = _lev(notional, equity)
+    ema_gap = ((close / daily_ema21) - 1.0) if daily_ema21 and close > 0 else None
+
+    lines = [
+        f"₿ 杠杆 {stamp} ·{state}· {action}",
+        SEP,
+        f"💼 NAV {_money(equity, 2)} ·敞口 {cur_lev:.2f}x ·名义 {_money(notional, 0)}",
+        f"📉 BTC {_money(close, 0)} ·EMA21 {_money(daily_ema21, 0)} ·乖离 {_pct(ema_gap, signed=True)}",
+    ]
+
     if state == LEVERED:
-        cur_lev = _lev(notional, equity)
-        dist_s = f"{dist_to_liq*100:.1f}%" if dist_to_liq is not None else "—"
         stop_px = lev_entry * (1 - naked_stop) if lev_entry else None
-        stop_s = f"{stop_px:.1f}" if stop_px else "—"
-        lines.append(f"  权益(NAV)=${equity:.2f}  名义=${notional:.2f}  实际杠杆={cur_lev:.2f}x")
-        lines.append(f"  强平价={liq_price:.1f}  距强平={dist_s}  进场价={lev_entry and f'{lev_entry:.1f}'}  续跌线(−{naked_stop*100:.0f}%)={stop_s}")
-    else:  # FLAT
+        lines.append("🟢 LEVERED 持有 2x 多头")
+        lines.append(f"      进场 {_money(lev_entry, 0)} ·续跌线 {_money(stop_px, 0)} ({_gap_to_line(close, stop_px)})")
+        lines.append(f"      强平 {_money(liq_price, 0)} ·距离 {_pct(dist_to_liq)}")
+    else:
         tp_px = flat_entry * (1 - tp) if flat_entry else None
         sl_px = flat_low * (1 + sl) if flat_low else None
-        lines.append(f"  权益(NAV)=${equity:.2f}  零敞口(FLAT 持 USDC)")
-        lines.append(f"  清仓价={flat_entry and f'{flat_entry:.1f}'}  TP线(−{tp*100:.0f}%)={tp_px and f'{tp_px:.1f}'}  "
-                     f"期最低={flat_low and f'{flat_low:.1f}'}  SL线(+{sl*100:.0f}%)={sl_px and f'{sl_px:.1f}'}")
+        lines.append("⚪️ FLAT 持 U 等待买回")
+        lines.append(f"      清仓 {_money(flat_entry, 0)} ·期低 {_money(flat_low, 0)}")
+        lines.append(f"      TP {_money(tp_px, 0)} ({_gap_to_line(close, tp_px)}) ·SL {_money(sl_px, 0)} ({_gap_to_line(close, sl_px)})")
+
     if rebalance_note:
-        lines.append(f"  再平衡: {rebalance_note}")
+        lines.append(f"🔁 再平衡: {rebalance_note}")
     if exec_note:
-        lines.append(f"  执行: {exec_note}")
+        lines.append(f"✅ 执行: {exec_note}")
     for w in (warnings or []):
-        lines.append(f"  {w}")
+        lines.append(f"⚠️ {w}")
     return "\n".join(lines)
