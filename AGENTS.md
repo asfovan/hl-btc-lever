@@ -128,12 +128,12 @@ V-D 深熊里也会回撤 **−49%**(策略档 §7.4:"少还一半"不是"不还
   - **1h 再平衡在引擎内按时刻自判**(`period_key`),不需单独 cron;每 15m tick 内 LEVERED 态到 1h
     边界才调仓。
 - ⚠️ wrapper 必须放在 songshu 能找到的 scripts 目录(本机 = `~/.songshu/scripts/`,与 hl-alpha wrapper
-  同级);job 的 `script` 字段填 wrapper **绝对路径**。
+  同级);job 的 `script` 字段填 wrapper **文件名**(`hl_btc_lever_state_engine.sh`),不要填绝对路径。
 - **启用命令**(songshu 自身的 `create_job` 负责生成 id/next_run_at/schedule_display,**勿手编
   `~/.songshu/cron/jobs.json`**):
   ```
   cronjob(action=create, no_agent=True, schedule="*/15 * * * *",
-          script="/home/asfos/.songshu/scripts/hl_btc_lever_state_engine.sh",
+          script="hl_btc_lever_state_engine.sh",
           name="hl-btc-lever-state-engine", deliver=<Telegram 频道>)
   ```
 - **关停 = 删除/禁用该 job**(避顶或异常时,见 §7.5);本腿 FLAT 态零敞口,停 cron 不留裸仓。
