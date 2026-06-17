@@ -122,13 +122,13 @@ V-D 深熊里也会回撤 **−49%**(策略档 §7.4:"少还一半"不是"不还
 ### 7.2 cron 接线(songshu 网关,no_agent)
 
 - 生产由 **1 个 songshu cronjob(no_agent 模式)** 驱动,每 15m 跑一次,stdout 逐字转发 Telegram:
-  - 调度 `*/15 * * * *`;wrapper `~/.songshu/scripts/hl_btc_lever_state_engine.sh`,内部
+  - 调度 `*/15 * * * *`;wrapper `~/.songshu/profiles/localbot/scripts/hl_btc_lever_state_engine.sh`,内部
     `exec` 本仓 `scripts/run_state_engine.sh --execute`(`--execute` + config `execution_target: mainnet`
     才真下单;repo 脚本带 **flock 防重叠锁**,逐币拉 K/429 退避单轮可能超周期,拿不到锁就跳过本 tick)。
   - **1h 再平衡在引擎内按时刻自判**(`period_key`),不需单独 cron;每 15m tick 内 LEVERED 态到 1h
     边界才调仓。
-- ⚠️ wrapper 必须放在 songshu 能找到的 scripts 目录(本机 = `~/.songshu/scripts/`,与 hl-alpha wrapper
-  同级);job 的 `script` 字段填 wrapper **文件名**(`hl_btc_lever_state_engine.sh`),不要填绝对路径。
+- ⚠️ wrapper 必须放在当前 profile 的 scripts 目录(本机 = `~/.songshu/profiles/localbot/scripts/`;旧根目录
+  `~/.songshu/scripts/` 不会被 cron no_agent 查找);job 的 `script` 字段填 wrapper **文件名**(`hl_btc_lever_state_engine.sh`),不要填绝对路径。
 - **启用命令**(songshu 自身的 `create_job` 负责生成 id/next_run_at/schedule_display,**勿手编
   `~/.songshu/cron/jobs.json`**):
   ```
