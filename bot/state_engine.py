@@ -1,0 +1,232 @@
+"""V-D 状态机引擎主循环(每 15m;LEVERED 态每 1h 再平衡)。
+
+设计:**状态由实盘持仓派生 + store 只存锚点**,彻底避免 store 与实盘 desync——
+  actual_state = 有 BTC 多仓 → LEVERED;无仓 → FLAT。
+  store 存交易所无法恢复的锚点(lev_entry / flat_entry / flat_low / last_reb_key);
+  靠「上次观测态」检测进场转移来设锚(进 LEVERED 设 lev_entry,进 FLAT 设 flat_entry/flat_low)。
+  rebalance 不改 lev_entry(naked_stop 锚 = 进 LEVERED 成交价,不随再平衡移动,同回测)。
+
+默认 report_only(不下单,只打印将执行的动作)。--execute + execution_target=mainnet 才真下单。
+K 线五道防线由 hl_info.klines_cached 保住;日线 EMA21 缺失 → fail-closed 维持当前态。
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from typing import Any, Dict, Optional
+
+from exchange.hl_info import HyperliquidInfoClient
+from exchange.hl_account import HyperliquidAccountClient
+from exchange.credentials import load_mainnet_credentials
+from strategy.state_machine import decide, LEVERED, FLAT, HOLD, TO_FLAT, TO_LEVER
+from strategy.rebalance import needs_rebalance, period_key, rebalance_order
+from strategy.ema import daily_ema21
+from bot.config import load_config
+from bot.state_store import StateStore, FsmState
+from bot import risk_guard, reporting
+
+
+SYMBOL = "BTC"
+
+
+def _f(x: Any, default: float = 0.0) -> float:
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return default
+
+
+def _strategy_params(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    s = cfg.get("strategy", {}) or {}
+    return {
+        "leverage": _f(s.get("leverage"), 2.0),
+        "tp": _f(s.get("tp"), 0.04),
+        "sl": _f(s.get("sl"), 0.03),
+        "naked_stop": _f(s.get("naked_stop"), 0.05),
+        "rebalance_seconds": int(s.get("rebalance_seconds", 3600)),
+        "rebalance_band": _f(s.get("rebalance_band"), 0.0),
+        "rebalance_min_change_usd": _f(s.get("rebalance_min_change_usd"), 0.0),
+        "ema_period": int(s.get("ema_period", 21)),
+        "ema_interval": str(s.get("ema_interval", "1d")),
+        "base_interval": str(s.get("base_interval", "15m")),
+        "mmr": _f(s.get("mmr"), 0.0125),  # HL Tier1 真实(P0 gate-1);回测口径 0.005
+        "liq_warn_distance_pct": _f(s.get("liq_warn_distance_pct"), 0.15),
+        "klines_base_limit": int(s.get("klines_base_limit", 100)),
+        "klines_ema_limit": int(s.get("klines_ema_limit", 60)),
+        "dust_notional_usd": _f(s.get("dust_notional_usd"), 1.0),
+    }
+
+
+def _closed_closes(klines):
+    """剔除 forming 末根,返回 (prev_close, close) = 最后两根【已收盘】base K 收盘价。"""
+    closed = klines[:-1] if len(klines) >= 1 else []
+    if len(closed) < 2:
+        return None, None
+    return _f(closed[-2][4]), _f(closed[-1][4])
+
+
+def run_once(config_path: str = "configs/config.yaml", execute: bool = False) -> str:
+    cfg = load_config(config_path)
+    p = _strategy_params(cfg)
+    hl = cfg.get("hyperliquid", {}) or {}
+    ex = cfg.get("execution", {}) or {}
+    base_url = hl.get("base_url", "https://api.hyperliquid.xyz")
+    use_proxy = bool(hl.get("use_proxy", False))
+    env_path = ex.get("mainnet_env", "configs/.env.mainnet")
+    store_path = ex.get("state_store", "data/fsm_state.json")
+    cache_dir = (((cfg.get("scan") or {}).get("kline_cache") or {}).get("dir")) or "data/cache/klines"
+    live = bool(execute) and str(ex.get("execution_target", "none")).lower() == "mainnet"
+
+    creds = load_mainnet_credentials(env_path)
+    info = HyperliquidInfoClient(base_url=base_url, use_proxy=use_proxy,
+                                 timeout_seconds=int(hl.get("timeout_seconds", 10)))
+    account = HyperliquidAccountClient(info, creds.account_address)
+
+    # --- 取数(五道防线在 klines_cached) ---
+    kl_base = info.klines_cached(SYMBOL, interval=p["base_interval"], limit=p["klines_base_limit"], cache_dir=cache_dir)
+    kl_ema = info.klines_cached(SYMBOL, interval=p["ema_interval"], limit=p["klines_ema_limit"], cache_dir=cache_dir)
+    prev_close, close = _closed_closes(kl_base)
+    d_ema = daily_ema21(kl_ema, period=p["ema_period"])
+    mids = info.all_mids()
+    price = _f(mids.get(SYMBOL)) or (close or 0.0)
+    now_ms = int(time.time() * 1000)
+
+    # --- 实盘持仓 + 权益 ---
+    st_raw = account.user_state()
+    positions = account.positions(st_raw)
+    bal = account.balances(st_raw)
+    equity = _f(bal.get("account_value"))
+    btc = next((q for q in positions if q.get("symbol") == SYMBOL), None)
+    cur_notional = _f(btc.get("notional_usdt")) if btc else 0.0
+    liq_price = _f(btc.get("liquidation_price")) if btc else 0.0
+    entry_px = _f(btc.get("entry_price")) if btc else 0.0
+    actual_state = LEVERED if cur_notional > p["dust_notional_usd"] else FLAT
+
+    # --- 载入/初始化锚点 store(state=上次观测态,用于检测进场转移) ---
+    store = StateStore(store_path)
+    fs = store.load() or FsmState(state=actual_state)
+    warnings = []
+
+    # 进场转移检测 → 设锚
+    if actual_state == LEVERED and fs.state != LEVERED:
+        fs.lev_entry = entry_px or price            # 进 LEVERED:锚=成交价(交易所 entry 近似)
+    if actual_state == FLAT and fs.state != FLAT:
+        fs.flat_entry = close or price              # 进 FLAT:锚=清仓价
+        fs.flat_low = close or price
+    if actual_state == LEVERED and not fs.lev_entry:
+        fs.lev_entry = entry_px or price            # 冷启动已有仓:补锚
+    if actual_state == FLAT and not fs.flat_entry:
+        fs.flat_entry = close or price
+        fs.flat_low = close or price
+    # FLAT 期跟踪最低收盘(SL 锚)
+    if actual_state == FLAT and close and fs.flat_low:
+        fs.flat_low = min(fs.flat_low, close)
+    fs.state = actual_state
+
+    # --- 决策 ---
+    action = decide(actual_state, prev_close, close, d_ema,
+                    flat_entry=fs.flat_entry, flat_low=fs.flat_low, lev_entry=fs.lev_entry,
+                    tp=p["tp"], sl=p["sl"], naked_stop=p["naked_stop"])
+
+    # --- 再平衡判定(仅 LEVERED 持仓;HOLD 时维持/恢复 2x 敞口) ---
+    reb_note = ""
+    reb_plan = None  # (side, sz, delta_usd)
+    if actual_state == LEVERED and action == HOLD:
+        if cur_notional <= p["dust_notional_usd"] and equity > 0:
+            reb_plan = rebalance_order(cur_notional, equity, price, leverage=p["leverage"])
+            reb_note = "初始/恢复开仓到 2x" if reb_plan else ""
+        elif needs_rebalance(now_ms, fs.last_reb_key, p["rebalance_seconds"]):
+            reb_plan = rebalance_order(cur_notional, equity, price, leverage=p["leverage"],
+                                       band=p["rebalance_band"], min_change_usd=p["rebalance_min_change_usd"])
+            reb_note = (f"周期边界再平衡 → {reb_plan[0]} {reb_plan[2]:+.0f}U" if reb_plan
+                        else "周期边界:杠杆在 band 内,免调")
+        if actual_state == LEVERED:
+            fs.last_reb_key = period_key(now_ms, p["rebalance_seconds"])
+
+    # --- 强平告警(仅 LEVERED) ---
+    if actual_state == LEVERED:
+        alert = risk_guard.liq_alert(price, liq_price, warn_distance_pct=p["liq_warn_distance_pct"])
+        if alert:
+            warnings.append(alert)
+    if equity <= 0 and actual_state == LEVERED:
+        warnings.append("⚠️ 权益读数 ≤0,异常 — 本 tick 不执行(fail-closed)")
+
+    # --- 执行 ---
+    exec_note = ""
+    if d_ema is None:
+        exec_note = "日线EMA21未预热/缺失 → 维持当前态不动作(fail-closed)"
+    elif not live:
+        if action != HOLD:
+            exec_note = f"[report_only] 将执行 {action}"
+        elif reb_plan:
+            exec_note = f"[report_only] 将再平衡 {reb_plan[0]} {abs(reb_plan[1]):.5f} BTC ({reb_plan[2]:+.0f}U)"
+        else:
+            exec_note = "[report_only] 无动作"
+    else:
+        exec_note = _execute(info, creds, base_url, action, reb_plan, fs, p,
+                             equity=equity, price=price, close=close, warnings=warnings, store=store)
+
+    store.save(fs)
+
+    # --- 渲染 ---
+    dt_str = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(now_ms / 1000))
+    dist = risk_guard.distance_to_liq_pct(price, liq_price)
+    out = reporting.render_status(
+        dt_str=dt_str, state=actual_state, action=action, close=close or 0.0, daily_ema21=d_ema,
+        equity=equity, notional=cur_notional, liq_price=liq_price, dist_to_liq=dist,
+        flat_entry=fs.flat_entry, flat_low=fs.flat_low, lev_entry=fs.lev_entry,
+        tp=p["tp"], sl=p["sl"], naked_stop=p["naked_stop"],
+        rebalance_note=reb_note, exec_note=exec_note, warnings=warnings,
+    )
+    return out
+
+
+def _execute(info, creds, base_url, action, reb_plan, fs: FsmState, p, *, equity, price, close, warnings, store) -> str:
+    """真下单(live)。返回执行说明。失败抛错由调用方/cron 捕获。"""
+    if warnings and any("fail-closed" in w for w in warnings):
+        return "异常旗标存在 → 跳过执行(fail-closed)"
+    from exchange.hl_exchange import HyperliquidExchangeClient
+    xchg = HyperliquidExchangeClient(creds, base_url)
+    L = p["leverage"]
+    if action == TO_FLAT:
+        resp = xchg.market_close(SYMBOL)              # 全平持 U → FLAT
+        fill = _f(resp.get("avgPrice")) or close or price
+        fs.state = FLAT
+        fs.flat_entry = fill
+        fs.flat_low = fill
+        return f"已全平 → FLAT(成交 {fill:.1f})"
+    if action == TO_LEVER:
+        xchg.update_leverage(SYMBOL, int(round(L)))
+        sz = (L * equity) / price
+        resp = xchg.market_open(SYMBOL, True, sz)     # 买回 2.0x → LEVERED
+        fill = _f(resp.get("avgPrice")) or price
+        fs.state = LEVERED
+        fs.lev_entry = fill
+        return f"已买回 {L:.1f}x(名义 ~${L*equity:.0f},成交 {fill:.1f})"
+    if reb_plan is not None:
+        side, sz, delta = reb_plan
+        if side == "buy":
+            if fs.lev_entry is None:                  # 初始/恢复开仓 → 同时设 lev_entry
+                xchg.update_leverage(SYMBOL, int(round(L)))
+            resp = xchg.market_open(SYMBOL, True, sz)
+            if fs.lev_entry is None:
+                fs.lev_entry = _f(resp.get("avgPrice")) or price
+        else:
+            resp = xchg.market_close(SYMBOL, sz)      # 减仓(reduce-only 语义由 close 提供)
+        return f"已再平衡 {side} {abs(sz):.5f} BTC ({delta:+.0f}U)"
+    return "无动作"
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="hl-btc-lever V-D 状态机引擎(默认 report_only)")
+    ap.add_argument("--config", default="configs/config.yaml")
+    ap.add_argument("--execute", action="store_true", help="真下单(还需 execution_target=mainnet)")
+    args = ap.parse_args(argv)
+    out = run_once(args.config, execute=args.execute)
+    print(out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

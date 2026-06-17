@@ -1,8 +1,10 @@
 # AGENTS.md — hl-btc-lever 规则与现状（Claude Code / Codex 共用）
 
 > 唯一权威规则源。开始任何任务前先读本文件。规则变更改这里（未来拆分则改 `rules/*.md`）。
-> 本仓 2026-06-13 建仓;**2026-06-17 进入开发准备阶段**——策略档已迁入本仓、开发计划已建,
-> `bot/` 生产代码按 dev-plan 分阶段落地(执行层参考蓝本 binance-futures-bot + 姊妹仓 hl-alpha)。
+> 本仓 2026-06-13 建仓;P0 三 gate 已核实(`docs/p0-gate-findings.md`);**2026-06-17 引擎已实现**——
+> `exchange/` 复用 hl-alpha 纯永续层,`strategy/`(V-D 状态机/再平衡/日线EMA21)+ `bot/`(状态机引擎/
+> FSM 持久化/强平校验/U本位日报)新写,pytest 30 全绿、report_only 对真实 HL 只读链路冒烟通过。
+> **当前姿态 = report_only(`execution_target: none`),未实弹下单。**
 > **本仓是独立项目;上线生产后由一个专属 LIVE AGENT 负责维护**(与其余 HL bot 各自独立、互不耦合)。
 
 ## 1. 项目是什么（多仓架构中的位置）

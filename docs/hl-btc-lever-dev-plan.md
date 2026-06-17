@@ -1,9 +1,16 @@
 # hl-btc-lever 开发计划:Hyperliquid BTC 恒定杠杆腿(U 本位)
 
-> 状态:**2026-06-17 开发准备启动**。策略已回测锁定(V-D 纯二态收割,`L2.0x/1h/1d/4%/3%/5%`),
-> 策略档已迁入本仓 `docs/btc_const_leverage_strategy_locked.md`(唯一指引)。本文档定开发结构与分阶段,
-> `bot/` 代码按 P0–P5 落地。体例参考 `hl-alpha/docs/hl-alpha-dev-plan.md`;但**本腿不是扫描评分 bot,
-> 是单标的状态机 bot**。文中「蓝本」= binance-futures-bot,「姊妹仓」= hl-alpha。
+> 状态:**2026-06-17 引擎已实现(report_only 跑通)**。策略已回测锁定(V-D 纯二态收割,
+> `L2.0x/1h/1d/4%/3%/5%`),P0 三 gate 已核实。`exchange/` 复用 hl-alpha 纯永续层,`strategy/`+`bot/`
+> 新写,pytest 30 全绿、report_only 对真实 HL 只读链路冒烟通过。**当前 = report_only,未实弹。**
+> 下方 P0–P5 分阶段为原始规划体例,实际按用户「跳过分阶段直接开发」一次性落地;**剩余 = 实弹下单
+> 验收(P3-P5)+ 灰度上线**。体例参考 `hl-alpha/docs/hl-alpha-dev-plan.md`;本腿是单标的状态机 bot。
+>
+> **已落地文件**:`strategy/state_machine.py`(V-D 决策,镜像回测)、`rebalance.py`(恒定杠杆再平衡)、
+> `ema.py`(日线 EMA21)、`bot/state_engine.py`(主循环:状态由实盘持仓派生+store 存锚点)、
+> `state_store.py`(FSM 锚点 JSON)、`risk_guard.py`(强平校验+U本位)、`reporting.py`(U本位日报)、
+> `config.py`;`configs/config.yaml`(锁定参数,`execution_target: none`)、`scripts/run_state_engine.sh`
+> (flock)、`tests/`(30 例)。凭据 `configs/.env.mainnet` 复用 hl-alpha(不入库)。
 
 ## Context(为什么做、做什么)
 

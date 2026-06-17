@@ -1,5 +1,23 @@
-.venv/
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Secrets
+configs/.env
+configs/.env.*
+!configs/.env.*.example
+
+# Runtime data
 data/
-*.log
+logs/
+*.db
+*.sqlite
+*.sqlite3
+
+# Editor
+.vscode/
+.idea/
+*.swp
+.DS_Store

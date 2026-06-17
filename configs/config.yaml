@@ -1,0 +1,38 @@
+# hl-btc-lever 配置 — BTC 恒定杠杆腿(U 本位,V-D 纯二态收割)
+# 策略段是 binance-backtest 锁定参数的镜像;改参须回回测仓走回测三段,禁止本仓直接调参。
+
+# ── 策略参数(🔒 回测锁定,镜像 btc_const_leverage_strategy_locked.md §7.2) ──
+strategy:
+  leverage: 2.0              # 恒定杠杆 L(回测裁决:震荡 Pareto 完胜 2.5x、闪崩抗到 −45%)
+  tp: 0.04                   # FLAT 期 TP:自清仓价跌 4% 低位回补 → 直升 2x
+  sl: 0.03                   # FLAT 期 SL:自最低收盘反弹 3% 反转确认 → 直升 2x
+  naked_stop: 0.05           # LEVERED 续跌兜底:自进场价跌 5% → 全平持 U
+  rebalance_seconds: 3600    # LEVERED 态再平衡周期(1h;回测抗闪崩最稳档)
+  rebalance_band: 0.0        # 杠杆漂出 [L−band, L+band] 才调;0=忠实回测(每边界无条件调)
+  rebalance_min_change_usd: 0.0   # 调仓名义额下限(抑制碎单);0=忠实回测
+  ema_interval: "1d"         # 大周期 EMA21 周期(命门:日线少假跌破)
+  ema_period: 21
+  base_interval: "15m"       # 监控/执行粒度
+  mmr: 0.0125                # HL BTC Tier1 真实维持保证金率(P0 gate-1;<$150M=maxLev40→1/(2·40))
+  liq_warn_distance_pct: 0.15   # 距强平 <15% 告警(2x 正常离强平 ~49%,触此=深度异常)
+  klines_base_limit: 100     # 15m K 拉取条数(够算信号即可)
+  klines_ema_limit: 60       # 1d K 拉取条数(EMA21 预热 21+ 根)
+  dust_notional_usd: 1.0     # 名义 < 此值视为无仓(FLAT)
+
+# ── 执行(默认 none = report_only 安全姿态;切 mainnet + --execute 才真下单)──
+execution:
+  execution_target: none     # none / mainnet
+  mainnet_env: configs/.env.mainnet   # HL agent wallet 凭据(从 hl-alpha 复用,不入库)
+  state_store: data/fsm_state.json    # FSM 锚点持久化
+  db: data/trading.db
+
+# ── 机器级(非敏感,单一来源)──
+hyperliquid:
+  base_url: "https://api.hyperliquid.xyz"
+  timeout_seconds: 10
+  use_proxy: false           # WSL 实测可直连;需代理改 true
+
+scan:
+  kline_cache:
+    enabled: true
+    dir: data/cache/klines    # K 线缓存(五道防线,见 exchange/hl_info.py)
