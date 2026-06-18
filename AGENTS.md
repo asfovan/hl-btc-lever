@@ -4,7 +4,7 @@
 > 本仓 2026-06-13 建仓;P0 三 gate 已核实(`docs/p0-gate-findings.md`);引擎 2026-06-17 实现——
 > `exchange/` 复用 hl-alpha 纯永续层,`strategy/`(V-D 状态机/再平衡/日线EMA21)+ `bot/`(状态机引擎/
 > FSM 持久化/强平校验/U本位日报)新写。**2026-06-17 实弹三路径验收通过**(撤退→买回 2x→1h 再平衡 各一次
-> + 逐笔对账,$100 灰度账户;验收捕获并修复 3 个命门 bug,见 §7.4),pytest 34 全绿。
+> + 逐笔对账,$100 灰度账户;验收捕获并修复 3 个命门 bug,见 §7.4),pytest 38 全绿。
 > **当前姿态 = `execution_target: mainnet`,账户 FLAT(零敞口),cron 待最终上线**(接线就绪见 §7.2)。
 > **本仓是独立项目;上线生产后由一个专属 LIVE AGENT 负责维护**(与其余 HL bot 各自独立、互不耦合)。
 
@@ -122,12 +122,12 @@ V-D 深熊里也会回撤 **−49%**(策略档 §7.4:"少还一半"不是"不还
 ### 7.2 cron 接线(songshu 网关,no_agent)
 
 - 生产由 **1 个 songshu cronjob(no_agent 模式)** 驱动,每 15m 跑一次,stdout 逐字转发 Telegram:
-  - 调度 `*/15 * * * *`;wrapper `~/.songshu/profiles/localbot/scripts/hl_btc_lever_state_engine.sh`,内部
+  - 调度 `*/15 * * * *`;wrapper `~/.songshu/profiles/hlbtcleverbot/scripts/hl_btc_lever_state_engine.sh`,内部
     `exec` 本仓 `scripts/run_state_engine.sh --execute`(`--execute` + config `execution_target: mainnet`
     才真下单;repo 脚本带 **flock 防重叠锁**,逐币拉 K/429 退避单轮可能超周期,拿不到锁就跳过本 tick)。
   - **1h 再平衡在引擎内按时刻自判**(`period_key`),不需单独 cron;每 15m tick 内 LEVERED 态到 1h
     边界才调仓。
-- ⚠️ wrapper 必须放在当前 profile 的 scripts 目录(本机 = `~/.songshu/profiles/localbot/scripts/`;旧根目录
+- ⚠️ wrapper 必须放在当前 profile 的 scripts 目录(本机 = `~/.songshu/profiles/hlbtcleverbot/scripts/`;旧根目录
   `~/.songshu/scripts/` 不会被 cron no_agent 查找);job 的 `script` 字段填 wrapper **文件名**(`hl_btc_lever_state_engine.sh`),不要填绝对路径。
 - **启用命令**(songshu 自身的 `create_job` 负责生成 id/next_run_at/schedule_display,**勿手编
   `~/.songshu/cron/jobs.json`**):
