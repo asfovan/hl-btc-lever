@@ -5,7 +5,7 @@
 ## 默认动作
 
 - 开始任何任务前,先读取 `AGENTS.md`
-- 涉及策略定义/回测依据时,继续读取本仓策略权威档 `docs/btc_const_leverage_strategy_locked.md`
+- 涉及策略定义/回测依据时,继续读取本仓策略权威档 `docs/btc_const_leverage_strategy.md`
   与开发计划 `docs/hl-btc-lever-dev-plan.md`(路径见 `AGENTS.md` §8 文档地图)
 
 ## 本文件维护规则

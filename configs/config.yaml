@@ -1,7 +1,7 @@
 # hl-btc-lever 配置 — BTC 恒定杠杆腿(U 本位,V-D 纯二态收割)
 # 策略段是 binance-backtest 锁定参数的镜像;改参须回回测仓走回测三段,禁止本仓直接调参。
 
-# ── 策略参数(🔒 回测锁定,镜像 btc_const_leverage_strategy_locked.md §7.2) ──
+# ── 策略参数(🔒 回测锁定,镜像 btc_const_leverage_strategy.md §7.2) ──
 strategy:
   # 恒定杠杆 L(回测裁决:震荡 Pareto 完胜 2.5x、闪崩抗到 −45%)
   leverage: 2.0

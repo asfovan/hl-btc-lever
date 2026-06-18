@@ -174,7 +174,7 @@ V-D 深熊里也会回撤 **−49%**(策略档 §7.4:"少还一半"不是"不还
 
 ## 8. 文档地图
 
-- **策略权威档(本腿唯一指引)**:本仓 `docs/btc_const_leverage_strategy_locked.md`
+- **策略权威档(本腿唯一指引)**:本仓 `docs/btc_const_leverage_strategy.md`
   (§7 V-D 状态机 / 参数继承 / 回测裁决;§1–6 纯恒定杠杆基线 + 爆仓压测;2026-06-17 自 binance-backtest 迁入)。
 - **开发计划**:本仓 `docs/hl-btc-lever-dev-plan.md`(目标结构 / 复用 vs 新写清单 / HL 差异坑 / P0–P5 阶段)。
 - 回测脚本/报告/方法论:在 **binance-backtest** 仓(`scripts/btc_dual_bucket.py`、`scripts/btc_const_lev_2x.py`、
