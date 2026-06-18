@@ -220,6 +220,10 @@ def _execute(info, creds, base_url, action, reb_plan, fs: FsmState, p, *, equity
     """真下单(live)。返回执行说明。失败抛错由调用方/cron 捕获。"""
     if warnings and any("fail-closed" in w for w in warnings):
         return "异常旗标存在 → 跳过执行(fail-closed)"
+    # 无下单意图(HOLD 且无再平衡)→ 短路返回,不构造下单 client、不发网络请求。
+    # 韧性:常态 FLAT/LEVERED·HOLD tick 不再依赖第二次 HL API 连接,瞬时超时不会把"无动作"崩成 script failed。
+    if action == HOLD and reb_plan is None:
+        return "无动作"
     from exchange.hl_exchange import HyperliquidExchangeClient
     from exchange.exchange_rules import ExchangeRulesBook, floor_to_step, HL_MIN_NOTIONAL
     xchg = HyperliquidExchangeClient(creds, base_url)
