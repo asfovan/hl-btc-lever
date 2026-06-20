@@ -6,8 +6,7 @@
 > 回测报告:V-D 裁决 `docs/backtest-result/2026-06-12_btc_dual_bucket.md`(脚本 `scripts/btc_dual_bucket.py`);
 > 纯恒定基线 `docs/backtest-result/2026-06-10_btc_const_lev_2x.md`(脚本 `scripts/btc_const_lev_2x.py`)。
 > 计价口径:**U 本位**(目标=期末 NAV 倍数)。时区:数据 UTC,人读北京时间(UTC+8)。
-> 由 `binance-backtest/docs/btc周线日线门策略.md` §6.2 剥离独立;V-D 状态机由囤币档状态机长仓移植而来
-> (推演过程存档于 binance-backtest `docs/btc双桶杠杆对冲策略.md`)。
+> 由 `binance-backtest/docs/btc周线日线门策略.md` §6.2 剥离独立;V-D 状态机由囤币档状态机长仓移植而来。
 >
 > **📍 本档归属(2026-06-17 迁入)**:本文件是 **hl-btc-lever 仓的唯一策略指引**,从 binance-backtest 仓
 > `docs/` 迁来。**杠杆腿(本腿)的策略权威源 = 本档**;开发计划见同仓 `hl-btc-lever-dev-plan.md`。
@@ -124,7 +123,7 @@
 ## 7. 🔒 生产形态:V-D 纯二态收割状态机(2026-06-12 回测敲定)
 
 > 报告 `docs/backtest-result/2026-06-12_btc_dual_bucket.md`(脚本 `scripts/btc_dual_bucket.py`)。
-> 由囤币档状态机长仓移植 + 四变体回测裁决而来,推演与候选裁决过程存档于 `docs/btc双桶杠杆对冲策略.md`。
+> 由囤币档状态机长仓移植 + 四变体回测裁决而来,推演与候选裁决过程见上述 dual_bucket 报告。
 > **部署 = 双桶之杠杆腿**:独立账户(Hyperliquid 纯永续,USDC 保证金),与囤币腿账户资金不互通;
 > 入场示例:总资金 60,000 中 35,000 归本腿(2x → 名义 70,000),25,000 归囤币腿(0.5 BTC@50k)。
 
