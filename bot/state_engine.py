@@ -140,6 +140,7 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
     cur_notional = _f(btc.get("notional_usdt")) if btc else 0.0
     liq_price = _f(btc.get("liquidation_price")) if btc else 0.0
     entry_px = _f(btc.get("entry_price")) if btc else 0.0
+    upnl = _f(btc.get("unrealized_pnl")) if btc else 0.0
     btc_direction = str(btc.get("direction") or "").upper() if btc else ""
     invalid_position = bool(btc and cur_notional > p["dust_notional_usd"] and btc_direction != "LONG")
     actual_state = LEVERED if cur_notional > p["dust_notional_usd"] and not invalid_position else FLAT
@@ -207,7 +208,7 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
         if alert:
             warnings.append(alert)
     if equity <= 0 and actual_state == LEVERED:
-        warnings.append("⚠️ 权益读数 ≤0,异常 — 本 tick 不执行(fail-closed)")
+        warnings.append("权益读数 ≤0,异常 — 本 tick 不执行(fail-closed)")
 
     # --- 执行 ---
     exec_note = ""
@@ -238,6 +239,7 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
         dt_str=dt_str, state=actual_state, action=action, close=close or 0.0, daily_ema21=d_ema,
         equity=equity, notional=cur_notional, liq_price=liq_price, dist_to_liq=dist,
         flat_entry=fs.flat_entry, flat_low=fs.flat_low, lev_entry=fs.lev_entry,
+        entry_px=entry_px, unrealized_pnl=upnl, leverage=p["leverage"],
         tp=p["tp"], sl=p["sl"], naked_stop=p["naked_stop"],
         rebalance_note=reb_note, exec_note=exec_note, warnings=warnings,
     )

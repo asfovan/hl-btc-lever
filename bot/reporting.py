@@ -24,6 +24,21 @@ def _money(v: Optional[float], decimals: int = 0) -> str:
     return f"${v:,.{decimals}f}"
 
 
+def _px(v: Optional[float]) -> str:
+    """开仓价裸数字(`@` 后面不再带 $),None/0→—。"""
+    if not v:
+        return "—"
+    return f"{v:,.0f}"
+
+
+def _money_signed(v: Optional[float], decimals: int = 2) -> str:
+    """带符号金额:盈利 +$3.21,亏损 -$2.10,None→—。"""
+    if v is None:
+        return "—"
+    sign = "+" if v >= 0 else "-"
+    return f"{sign}${abs(v):,.{decimals}f}"
+
+
 def _pct(v: Optional[float], signed: bool = False) -> str:
     if v is None:
         return "—"
@@ -47,6 +62,20 @@ def _gap_to_line(close: float, line: Optional[float]) -> str:
     return _pct((line / close) - 1.0, signed=True)
 
 
+def _trigger_lines(close: float, candidates) -> str:
+    """把多个触发线都渲染出来,按离现价由近到远排序,以 ` · ` 连接。
+
+    candidates: [(label, price), ...];price 为空者忽略。每项渲染成 `标签 价格 (乖离%)`。
+    """
+    if close <= 0:
+        return "—"
+    valid = [(lab, px) for lab, px in candidates if px]
+    if not valid:
+        return "—"
+    valid.sort(key=lambda lp: abs(lp[1] / close - 1.0))
+    return " · ".join(f"{lab} {_money(px, 0)} ({_gap_to_line(close, px)})" for lab, px in valid)
+
+
 def render_status(
     *,
     dt_str: str,
@@ -61,6 +90,9 @@ def render_status(
     flat_entry: Optional[float],
     flat_low: Optional[float],
     lev_entry: Optional[float],
+    entry_px: Optional[float],
+    unrealized_pnl: Optional[float],
+    leverage: float,
     tp: float,
     sl: float,
     naked_stop: float,
@@ -77,23 +109,32 @@ def render_status(
     ema_gap = ((close / daily_ema21) - 1.0) if daily_ema21 and close > 0 else None
 
     lines = [
-        f"₿ 杠杆 {stamp} ·{state}· {action}",
+        f"₿ Lever {stamp} · {action}",
         SEP,
         f"💼 NAV {_money(equity, 2)} ·敞口 {cur_lev:.2f}x ·名义 {_money(notional, 0)}",
         f"📉 BTC {_money(close, 0)} ·EMA21 {_money(daily_ema21, 0)} ·乖离 {_pct(ema_gap, signed=True)}",
     ]
 
     if state == LEVERED:
+        margin = (notional / leverage) if (notional and leverage) else None
+        roe = (unrealized_pnl / margin) if (margin and unrealized_pnl is not None) else None
         stop_px = lev_entry * (1 - naked_stop) if lev_entry else None
-        lines.append("🟢 LEVERED 持有 2x 多头")
-        lines.append(f"      进场 {_money(lev_entry, 0)} ·续跌线 {_money(stop_px, 0)} ({_gap_to_line(close, stop_px)})")
-        lines.append(f"      强平 {_money(liq_price, 0)} ·距离 {_pct(dist_to_liq)}")
+        nxt = _trigger_lines(close, [
+            (f"续跌{naked_stop * 100:.0f}%", stop_px),
+            ("下穿EMA21", daily_ema21),
+        ])
+        lines.append(f"🟢 LEVERED @{_px(entry_px)} {_money_signed(unrealized_pnl)} {_pct(roe, signed=True)}")
+        lines.append(f"      ⏭️ {nxt}")
+        lines.append(f"      🚨 强平 {_money(liq_price, 0)} ·距离 {_pct(dist_to_liq)}")
     else:
         tp_px = flat_entry * (1 - tp) if flat_entry else None
         sl_px = flat_low * (1 + sl) if flat_low else None
-        lines.append("⚪️ FLAT 持 U 等待买回")
-        lines.append(f"      清仓 {_money(flat_entry, 0)} ·期低 {_money(flat_low, 0)}")
-        lines.append(f"      TP {_money(tp_px, 0)} ({_gap_to_line(close, tp_px)}) ·SL {_money(sl_px, 0)} ({_gap_to_line(close, sl_px)})")
+        nxt = _trigger_lines(close, [
+            (f"跌{tp * 100:.0f}%回补", tp_px),
+            (f"反弹{sl * 100:.0f}%反转", sl_px),
+        ])
+        lines.append(f"⚪️ FLAT @{_px(flat_entry)} 持U等待买回")
+        lines.append(f"      ⏭️ {nxt}")
 
     if rebalance_note:
         lines.append(f"🔁 再平衡: {rebalance_note}")

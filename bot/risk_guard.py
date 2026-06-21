@@ -41,6 +41,6 @@ def liq_alert(price: float, liq_price: float, *, warn_distance_pct: float) -> Op
     if d is None:
         return None
     if d < warn_distance_pct:
-        return (f"⚠️ 逼近强平:现价 {price:.1f} 距强平价 {liq_price:.1f} "
+        return (f"逼近强平:现价 {price:.1f} 距强平价 {liq_price:.1f} "
                 f"仅剩 {d*100:.1f}%(告警阈 {warn_distance_pct*100:.0f}%)")
     return None
