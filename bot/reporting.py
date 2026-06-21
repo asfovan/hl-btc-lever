@@ -62,18 +62,16 @@ def _gap_to_line(close: float, line: Optional[float]) -> str:
     return _pct((line / close) - 1.0, signed=True)
 
 
-def _trigger_lines(close: float, candidates) -> str:
-    """把多个触发线都渲染出来,按离现价由近到远排序,以 ` · ` 连接。
+def _trigger_block(close: float, candidates) -> list:
+    """⏭️ 下一步触发块:每个触发各占一行,按离现价由近到远排序;首行带 ⏭️,其余缩进对齐。
 
     candidates: [(label, price), ...];price 为空者忽略。每项渲染成 `标签 价格 (乖离%)`。
+    返回待追加的行列表。
     """
-    if close <= 0:
-        return "—"
-    valid = [(lab, px) for lab, px in candidates if px]
-    if not valid:
-        return "—"
+    valid = [(lab, px) for lab, px in candidates if px] if close > 0 else []
     valid.sort(key=lambda lp: abs(lp[1] / close - 1.0))
-    return " · ".join(f"{lab} {_money(px, 0)} ({_gap_to_line(close, px)})" for lab, px in valid)
+    items = [f"{lab} {_money(px, 0)} ({_gap_to_line(close, px)})" for lab, px in valid] or ["—"]
+    return [f"      ⏭️ {items[0]}"] + [f"         {it}" for it in items[1:]]
 
 
 def render_status(
@@ -119,22 +117,20 @@ def render_status(
         margin = (notional / leverage) if (notional and leverage) else None
         roe = (unrealized_pnl / margin) if (margin and unrealized_pnl is not None) else None
         stop_px = lev_entry * (1 - naked_stop) if lev_entry else None
-        nxt = _trigger_lines(close, [
+        lines.append(f"🟢 LEVERED @{_px(entry_px)} {_money_signed(unrealized_pnl)} {_pct(roe, signed=True)}")
+        lines.extend(_trigger_block(close, [
             (f"续跌{naked_stop * 100:.0f}%", stop_px),
             ("下穿EMA21", daily_ema21),
-        ])
-        lines.append(f"🟢 LEVERED @{_px(entry_px)} {_money_signed(unrealized_pnl)} {_pct(roe, signed=True)}")
-        lines.append(f"      ⏭️ {nxt}")
+        ]))
         lines.append(f"      🚨 强平 {_money(liq_price, 0)} ·距离 {_pct(dist_to_liq)}")
     else:
         tp_px = flat_entry * (1 - tp) if flat_entry else None
         sl_px = flat_low * (1 + sl) if flat_low else None
-        nxt = _trigger_lines(close, [
+        lines.append(f"⚪️ FLAT @{_px(flat_entry)} 持U等待买回")
+        lines.extend(_trigger_block(close, [
             (f"跌{tp * 100:.0f}%回补", tp_px),
             (f"反弹{sl * 100:.0f}%反转", sl_px),
-        ])
-        lines.append(f"⚪️ FLAT @{_px(flat_entry)} 持U等待买回")
-        lines.append(f"      ⏭️ {nxt}")
+        ]))
 
     if rebalance_note:
         lines.append(f"🔁 再平衡: {rebalance_note}")
