@@ -19,6 +19,12 @@ def test_levered_cross_down_to_flat():
                   lev_entry=100.0, **PARAMS) == TO_FLAT
 
 
+def test_levered_cross_down_uses_prev_and_current_daily_ema():
+    # 日界附近 ema[i-1] 与 ema[i] 可不同;应按回测 c[i-1]≥ema[i-1] 且 c[i]<ema[i]。
+    assert decide(LEVERED, 105.0, 104.0, 110.0, flat_entry=None, flat_low=None,
+                  lev_entry=100.0, prev_daily_ema21=100.0, **PARAMS) == TO_FLAT
+
+
 def test_levered_no_cross_when_already_below():
     # 上一根已在下方(98<100)、这一根仍在下方 → 不是穿越瞬间 → HOLD(且未触续跌)
     assert decide(LEVERED, 98.0, 97.5, 100.0, flat_entry=None, flat_low=None,

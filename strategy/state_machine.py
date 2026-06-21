@@ -48,6 +48,7 @@ def decide(
     tp: float,
     sl: float,
     naked_stop: float,
+    prev_daily_ema21: Optional[float] = None,
 ) -> str:
     """V-D 转移决策。返回 HOLD / TO_FLAT / TO_LEVER。
 
@@ -55,18 +56,23 @@ def decide(
       state        当前态(LEVERED / FLAT)
       prev_close   上一根 base K 收盘价(下穿判据需要)
       close        当前根 base K 收盘价
-      daily_ema21  当前日线 EMA21(已 ffill;None=尚未预热/数据缺失 → fail-closed)
+      daily_ema21  当前 base K 对齐的日线 EMA21(已 ffill;None=尚未预热/数据缺失 → fail-closed)
+      prev_daily_ema21 上一根 base K 对齐的日线 EMA21;缺省时兼容旧调用,用 daily_ema21
       flat_entry   进 FLAT 的清仓成交价(TP 基准)
       flat_low     FLAT 期最低收盘(SL 基准,跟踪式)
       lev_entry    进 LEVERED 的成交价(naked_stop 基准 = B 锚)
       tp/sl/naked_stop  止盈/反转/续跌阈值(真值以 config 为准)
     """
-    # fail-closed:日线 EMA21 或价格缺失 → 不动作
-    if not _positive(daily_ema21) or not _positive(prev_close) or not _positive(close):
+    prev_ema = prev_daily_ema21 if prev_daily_ema21 is not None else daily_ema21
+
+    # fail-closed:当前日线 EMA21 或当前价格缺失 → 不动作
+    if not _positive(daily_ema21) or not _positive(close):
         return HOLD
 
     if state == LEVERED:
-        cross_dn = prev_close >= daily_ema21 and close < daily_ema21
+        if not _positive(prev_ema) or not _positive(prev_close):
+            return HOLD
+        cross_dn = prev_close >= prev_ema and close < daily_ema21
         stop_dn = _positive(lev_entry) and close <= lev_entry * (1.0 - naked_stop)
         return TO_FLAT if (cross_dn or stop_dn) else HOLD
 

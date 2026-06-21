@@ -1,7 +1,7 @@
 """日线 EMA21 + 强平口径单测。"""
 import pytest
 
-from strategy.ema import daily_ema21
+from strategy.ema import DAY_MS, daily_ema21, daily_ema21_pair
 from bot import risk_guard
 
 
@@ -28,6 +28,24 @@ def test_daily_ema21_tracks_trend():
     kl = [_kl(float(100 + i)) for i in range(40)] + [_kl(999.0)]
     val = daily_ema21(kl, period=21)
     assert val is not None and 100.0 < val < 139.0
+
+
+def test_daily_ema21_pair_aligns_prev_and_current_base_bar_at_day_boundary():
+    # 日线 EMA 在 open+1d 后可用;UTC 00:00 的 15m bar 可以拿到新 EMA,前一根仍用旧 EMA。
+    rows = []
+    for i, close in enumerate([10.0, 20.0, 30.0]):
+        rows.append([i * DAY_MS, close, close, close, close, 0])
+    rows.append([3 * DAY_MS, 999.0, 999.0, 999.0, 999.0, 0])  # forming,应剔除
+
+    prev_ema, cur_ema = daily_ema21_pair(
+        rows,
+        prev_base_open_ms=2 * DAY_MS - 15 * 60 * 1000,
+        base_open_ms=2 * DAY_MS,
+        period=2,
+    )
+
+    assert prev_ema == pytest.approx(10.0)
+    assert cur_ema == pytest.approx(16.6666666667)
 
 
 # ── 强平口径(P0 gate-1)──

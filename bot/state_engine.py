@@ -21,7 +21,7 @@ from exchange.hl_account import HyperliquidAccountClient
 from exchange.credentials import load_mainnet_credentials
 from strategy.state_machine import decide, LEVERED, FLAT, HOLD, TO_FLAT, TO_LEVER
 from strategy.rebalance import needs_rebalance, period_key, rebalance_order
-from strategy.ema import daily_ema21
+from strategy.ema import daily_ema21_pair
 from bot.config import load_config
 from bot.state_store import StateStore, FsmState
 from bot import risk_guard, reporting
@@ -59,12 +59,23 @@ def _strategy_params(cfg: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _closed_closes(klines):
-    """剔除 forming 末根,返回 (prev_close, close) = 最后两根【已收盘】base K 收盘价。"""
+def _closed_bars(klines):
+    """剔除 forming 末根,返回最后两根【已收盘】base K 的 (open_ms, close)。"""
     closed = klines[:-1] if len(klines) >= 1 else []
     if len(closed) < 2:
-        return None, None
-    return _f(closed[-2][4]), _f(closed[-1][4])
+        return None, None, None, None
+    try:
+        prev_open = int(float(closed[-2][0]))
+        open_ms = int(float(closed[-1][0]))
+    except (TypeError, ValueError, IndexError):
+        return None, None, None, None
+    return prev_open, _f(closed[-2][4]), open_ms, _f(closed[-1][4])
+
+
+def _closed_closes(klines):
+    """兼容旧单测/调用:返回最后两根已收 base K 收盘价。"""
+    _prev_open, prev_close, _open_ms, close = _closed_bars(klines)
+    return prev_close, close
 
 
 def _positive(x: Optional[float]) -> bool:
@@ -113,8 +124,8 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
     # --- 取数(五道防线在 klines_cached) ---
     kl_base = info.klines_cached(SYMBOL, interval=p["base_interval"], limit=p["klines_base_limit"], cache_dir=cache_dir)
     kl_ema = info.klines_cached(SYMBOL, interval=p["ema_interval"], limit=p["klines_ema_limit"], cache_dir=cache_dir)
-    prev_close, close = _closed_closes(kl_base)
-    d_ema = daily_ema21(kl_ema, period=p["ema_period"])
+    prev_open_ms, prev_close, open_ms, close = _closed_bars(kl_base)
+    prev_d_ema, d_ema = daily_ema21_pair(kl_ema, prev_open_ms, open_ms, period=p["ema_period"])
     mids = info.all_mids()
     price = _f(mids.get(SYMBOL)) or (close or 0.0)
     now_ms = int(time.time() * 1000)
@@ -129,7 +140,9 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
     cur_notional = _f(btc.get("notional_usdt")) if btc else 0.0
     liq_price = _f(btc.get("liquidation_price")) if btc else 0.0
     entry_px = _f(btc.get("entry_price")) if btc else 0.0
-    actual_state = LEVERED if cur_notional > p["dust_notional_usd"] else FLAT
+    btc_direction = str(btc.get("direction") or "").upper() if btc else ""
+    invalid_position = bool(btc and cur_notional > p["dust_notional_usd"] and btc_direction != "LONG")
+    actual_state = LEVERED if cur_notional > p["dust_notional_usd"] and not invalid_position else FLAT
 
     # --- 载入/初始化锚点 store(state=上次观测态,用于检测进场转移) ---
     store = StateStore(store_path)
@@ -137,6 +150,8 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
     store_missing = loaded_fs is None
     fs = loaded_fs or FsmState(state=actual_state)
     warnings = []
+    if invalid_position:
+        warnings.append(f"检测到 BTC {btc_direction or 'UNKNOWN'} 非多头持仓,策略只允许 LONG/FLAT → 本 tick 跳过(fail-closed)")
 
     # 进场转移检测 → 设锚
     if actual_state == LEVERED and fs.state != LEVERED:
@@ -155,18 +170,26 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
     fs.state = actual_state
 
     # --- 决策 ---
-    action = decide(actual_state, prev_close, close, d_ema,
-                    flat_entry=fs.flat_entry, flat_low=fs.flat_low, lev_entry=fs.lev_entry,
-                    tp=p["tp"], sl=p["sl"], naked_stop=p["naked_stop"])
-    cold_action = _cold_start_action(p["cold_start"], actual_state, store_missing, close, d_ema)
-    if action == HOLD and cold_action is not None:
-        action = cold_action
-        warnings.append(f"冷启动策略 {p['cold_start']} → 首次入场 2x")
+    price_ready = _positive(prev_close) and _positive(close)
+    signal_ready = price_ready and _positive(d_ema) and (
+        actual_state != LEVERED or _positive(prev_d_ema)
+    )
+    if invalid_position:
+        action = HOLD
+    else:
+        action = decide(actual_state, prev_close, close, d_ema,
+                        flat_entry=fs.flat_entry, flat_low=fs.flat_low, lev_entry=fs.lev_entry,
+                        tp=p["tp"], sl=p["sl"], naked_stop=p["naked_stop"],
+                        prev_daily_ema21=prev_d_ema)
+        cold_action = _cold_start_action(p["cold_start"], actual_state, store_missing, close, d_ema)
+        if action == HOLD and cold_action is not None:
+            action = cold_action
+            warnings.append(f"冷启动策略 {p['cold_start']} → 首次入场 2x")
 
     # --- 再平衡判定(仅 LEVERED 持仓;HOLD 时维持/恢复 2x 敞口) ---
     reb_note = ""
     reb_plan = None  # (side, sz, delta_usd)
-    if actual_state == LEVERED and action == HOLD:
+    if signal_ready and actual_state == LEVERED and action == HOLD:
         if cur_notional <= p["dust_notional_usd"] and equity > 0:
             reb_plan = rebalance_order(cur_notional, equity, price, leverage=p["leverage"])
             reb_note = "初始/恢复开仓到 2x" if reb_plan else ""
@@ -188,8 +211,11 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
 
     # --- 执行 ---
     exec_note = ""
-    if d_ema is None:
-        exec_note = "日线EMA21未预热/缺失 → 维持当前态不动作(fail-closed)"
+    fail_closed = invalid_position or not signal_ready or (equity <= 0 and actual_state == LEVERED)
+    if invalid_position:
+        exec_note = "异常持仓方向 → 维持当前态不动作(fail-closed)"
+    elif not signal_ready:
+        exec_note = "日线EMA21/价格未预热或缺失 → 维持当前态不动作(fail-closed)"
     elif not live:
         if action != HOLD:
             exec_note = f"[report_only] 将执行 {action}"
@@ -201,7 +227,9 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
         exec_note = _execute(info, creds, base_url, action, reb_plan, fs, p,
                              equity=equity, price=price, close=close, warnings=warnings, store=store)
 
-    store.save(fs)
+    if live and not fail_closed:
+        fs.updated_ms = now_ms
+        store.save(fs)
 
     # --- 渲染 ---
     dt_str = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(now_ms / 1000))
