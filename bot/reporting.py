@@ -109,8 +109,8 @@ def render_status(
     lines = [
         f"₿ Lever {stamp} · {action}",
         SEP,
-        f"💼 NAV {_money(equity, 2)} ·敞口 {cur_lev:.2f}x ·名义 {_money(notional, 0)}",
-        f"📉 BTC {_money(close, 0)} ·EMA21 {_money(daily_ema21, 0)} ·乖离 {_pct(ema_gap, signed=True)}",
+        f"🎯 NAV {_money(equity, 2)} ·{cur_lev:.2f}x ·名义 {_money(notional, 0)}",
+        f"🚦 {_money(close, 0)} ·EMA21 {_money(daily_ema21, 0)} ·乖离 {_pct(ema_gap, signed=True)}",
     ]
 
     if state == LEVERED:
