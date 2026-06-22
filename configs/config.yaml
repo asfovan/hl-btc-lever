@@ -44,6 +44,8 @@ execution:
   mainnet_env: configs/.env.mainnet
   # FSM 锚点持久化
   state_store: data/fsm_state.json
+  # NAV 时序(append-only JSONL,每 tick 一行;供 dashboard 画密集账户净值曲线)
+  nav_store: data/nav_snapshots.jsonl
   db: data/trading.db
 
 # ── 机器级(非敏感,单一来源)──

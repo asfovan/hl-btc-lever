@@ -64,3 +64,41 @@ class StateStore:
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
+
+
+class NavSnapshotStore:
+    """账户净值时序(append-only JSONL,每 tick 一行)。
+
+    与 fsm_state.json(只存【当前】态)分开职责:这里留【历史】,供 dashboard 画密集
+    NAV 曲线。每行一条独立 JSON,append-only:崩溃至多丢正在写的最后一行,已落的行不受影响,
+    无需原子重写整个文件。每条记录:
+      ts        UTC 毫秒
+      nav       账户净值(equity_nav = perp accountValue + free spot)
+      notional  当前名义敞口(可空)
+      price     当前价(可空)
+      state     LEVERED / FLAT(可空)
+    落库纯属遥测:写失败只损失一个数据点,【调用方必须 fail-open】,绝不可阻断交易。
+    """
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+
+    def append(
+        self,
+        *,
+        ts: int,
+        nav: float,
+        notional: Optional[float] = None,
+        price: Optional[float] = None,
+        state: Optional[str] = None,
+    ) -> None:
+        rec: dict = {"ts": int(ts), "nav": float(nav)}
+        if notional is not None:
+            rec["notional"] = float(notional)
+        if price is not None:
+            rec["price"] = float(price)
+        if state is not None:
+            rec["state"] = str(state)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")

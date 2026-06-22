@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 from exchange.hl_info import HyperliquidInfoClient
@@ -23,7 +24,7 @@ from strategy.state_machine import decide, LEVERED, FLAT, HOLD, TO_FLAT, TO_LEVE
 from strategy.rebalance import needs_rebalance, period_key, rebalance_order
 from strategy.ema import daily_ema21_pair
 from bot.config import load_config
-from bot.state_store import StateStore, FsmState
+from bot.state_store import StateStore, FsmState, NavSnapshotStore
 from bot import risk_guard, reporting
 
 
@@ -113,6 +114,7 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
     use_proxy = bool(hl.get("use_proxy", False))
     env_path = ex.get("mainnet_env", "configs/.env.mainnet")
     store_path = ex.get("state_store", "data/fsm_state.json")
+    nav_store_path = ex.get("nav_store", str(Path(store_path).parent / "nav_snapshots.jsonl"))
     cache_dir = (((cfg.get("scan") or {}).get("kline_cache") or {}).get("dir")) or "data/cache/klines"
     live = bool(execute) and str(ex.get("execution_target", "none")).lower() == "mainnet"
 
@@ -233,6 +235,18 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
         fs.ema_i = d_ema   # 当前日线 EMA21(供 dashboard 复算下穿触发/价差)
         fs.c_i = close     # 当前收盘价
         store.save(fs)
+
+    # NAV 时序落库:无论动作/是否 fail_closed,只要拿到有效权益(equity>0)就记一行,
+    # 供 dashboard 画密集账户净值曲线(FLAT/LEVERED 态 NAV 同样有意义)。纯遥测 →
+    # fail-open:落库异常仅丢一个点,绝不可阻断交易。
+    if live and equity > 0:
+        try:
+            NavSnapshotStore(nav_store_path).append(
+                ts=now_ms, nav=equity, notional=cur_notional,
+                price=price or None, state=actual_state,
+            )
+        except Exception as exc:  # noqa: BLE001 - 遥测落库失败不可阻断交易
+            warnings.append(f"NAV 快照落库失败(忽略): {exc}")
 
     # --- 渲染 ---
     dt_str = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(now_ms / 1000))
