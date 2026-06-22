@@ -28,6 +28,10 @@ class FsmState:
     flat_low: Optional[float] = None
     last_reb_key: Optional[int] = None
     updated_ms: Optional[int] = None
+    # 当前 bar 对齐的日线 EMA21 / 当前收盘价(供 dashboard 只读复算下穿触发/价差);
+    # 只存当前值、不留历史。旧文件缺键 → None(dataclass 默认)。
+    ema_i: Optional[float] = None
+    c_i: Optional[float] = None
 
     def validate(self) -> None:
         if self.state not in STATES:

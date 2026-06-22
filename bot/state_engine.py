@@ -230,6 +230,8 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
 
     if live and not fail_closed:
         fs.updated_ms = now_ms
+        fs.ema_i = d_ema   # 当前日线 EMA21(供 dashboard 复算下穿触发/价差)
+        fs.c_i = close     # 当前收盘价
         store.save(fs)
 
     # --- 渲染 ---
