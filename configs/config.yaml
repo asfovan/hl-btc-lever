@@ -46,6 +46,8 @@ execution:
   state_store: data/fsm_state.json
   # NAV 时序(append-only JSONL,每 tick 一行;供 dashboard 画密集账户净值曲线)
   nav_store: data/nav_snapshots.jsonl
+  # 外部现金流登记(append-only JSONL,人工 `python -m bot.cashflow add`;供 dashboard 算 TWR 剔除注资)
+  cashflow_store: data/cashflows.jsonl
   db: data/trading.db
 
 # ── 机器级(非敏感,单一来源)──

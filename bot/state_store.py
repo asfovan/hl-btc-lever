@@ -102,3 +102,51 @@ class NavSnapshotStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+class CashflowStore:
+    """外部现金流(注资/提取)登记(append-only JSONL,人工一次性事件)。
+
+    供 dashboard 算时间加权收益率(TWR)剔除外部流动:nav 时序里的「注资跳变」不能算策略收益。
+    与 NavSnapshotStore 分开:那是每 tick 遥测,这是稀疏的人工事件。每条记录:
+      ts          流动发生时刻(UTC 毫秒);TWR 按「期初」归入子期,须落在注资前末快照与后首快照之间
+      amount_usd  含符号美金额:注资正 / 提取负
+      kind        deposit / withdraw
+      note        备注
+      created_ms  登记写入时刻(UTC 毫秒)
+    """
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+
+    def append(
+        self,
+        *,
+        ts: int,
+        amount_usd: float,
+        kind: str,
+        note: str = "",
+        created_ms: int,
+    ) -> None:
+        rec = {
+            "ts": int(ts),
+            "amount_usd": float(amount_usd),
+            "kind": str(kind),
+            "note": str(note),
+            "created_ms": int(created_ms),
+        }
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    def read_all(self) -> list[dict]:
+        """按写入顺序返回全部记录;文件缺失 → []。"""
+        if not self.path.exists():
+            return []
+        out: list[dict] = []
+        with self.path.open(encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    out.append(json.loads(line))
+        return out
