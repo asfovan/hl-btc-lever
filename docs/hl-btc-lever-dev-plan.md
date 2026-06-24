@@ -194,3 +194,38 @@
 - **避顶判据**:bot 不自动判顶,人工关停;是否要加"接近前高/极端涨幅"的提醒(仅告警、不自动平),上线后定。
 - **2022 式无反弹崩盘 / 牛顶入场**:策略档 §4.4 的回测死角(全部数字建立在 2023 周期底入场一条轨迹),
   死扛在牛顶进+无反弹熊会惨得多;避顶纪律 + 强平缓冲是唯一缓冲,上线后监控。
+
+---
+
+## naked_stop 盘中触发(resting-stop)实现方案(2026-06-25;定档见策略档 §7.5)
+
+> 定档结论:naked_stop 阈值维持 **5%** 不动,执行口径由「收盘判定·次根开盘」改为「**盘中触发价成交**」。
+> 本节给执行架构,**尚未写生产代码**,按 P3 小额灰度验收后再上量。
+
+**为何不能靠加密轮询**:把 cron 从 15m/1h 提到 1min 仍受「只读已收盘 K」限制,且 1min 粒度对「15min 再跌 10 点」
+仍可慢一根;真正的盘中保护必须把触发权交给**交易所侧挂单**,bot 只负责维护这张单。
+
+**本腿优势:保护动作是单腿**——naked_stop = `TO_FLAT` = 全平 2x 多仓到 0x。一张 reduce-only 触发市价单即可,
+HL 客户端**已具备原语** `HyperliquidExchangeClient.place_trigger(symbol, is_buy=False, sz=持仓量, trigger_px=lev_entry×0.95, tpsl="sl", reduce_only=True)`。
+
+**方案(推荐:交易所 reduce-only SL 触发单 + bot 维护)**:
+1. **进 LEVERED 即挂**:每次 `TO_LEVER`/冷启动开 2x 成交后,记 `lev_entry`,挂一张 reduce-only SL 触发单
+   `trigger_px = lev_entry×(1−0.05)`、`sz = 当前永续多 size`、`is_buy=False`。store 存 `stop_oid`。
+2. **再平衡时改 size**:1h 再平衡只改仓位 size、**不动 `lev_entry`**(同回测锚不漂移)→ 触发价不变,但 `sz` 变;
+   每次再平衡后 **cancel 旧 `stop_oid` + 重挂新 size**(或用 HL 改单)。碎量再平衡免调时同样跳过改单。
+3. **进 FLAT 即撤**:`TO_FLAT`(无论由本 SL 触发单成交、还是由 `cross_dn`/EMA 引擎平仓触发)后 **cancel `stop_oid`**,
+   清 store 锚;FLAT 态零敞口、无挂单。
+4. **cross_dn 仍走引擎**:EMA21 下穿是日线收盘判据,保持现状(收盘判定·次根开盘),**不进交易所挂单**——
+   只有 naked_stop 这条价格触发改盘中。两条出口并存:谁先到谁平,SL 触发单成交后引擎下一拍 reconcile 到 FLAT。
+5. **fail-closed / reconcile**:每 tick 校验「LEVERED 持仓 ⇄ 存在对应 reduce-only SL 单且 trigger/size 匹配」;
+   缺单/参数漂移 → 重挂并告警;发现持仓已被 SL 单平掉(actual_state 变 FLAT)→ 引擎照常派生 FLAT、撤残单、设 `flat_entry/flat_low`。
+   挂单/撤单失败**不可静默**(naked_stop 是 2x 腿唯一价格保护),失败即告警 + 下一 tick 重试。
+
+**备选(纯 bot 盘中盯价)**:5min cron + HL `all_mids()` 实时价,价 ≤ `lev_entry×0.95` 即市价平 → FLAT。
+实现简单、无挂单维护,但保护粒度=轮询周期(5min 仍可慢)、且依赖 bot/cron 存活。**仅作交易所挂单不可用时的降级。**
+
+**坑位**:① HL trigger 单的 `sz` 须按 szDecimals 取整(同 `_round_sz`);② 触发市价单成交价可能劣于 trigger(急跌滑点)——
+回测已验 50bps 劣化仍胜 A,灰度须实测真实触发滑点;③ 重挂竞态:先 place 新单成功再 cancel 旧单,避免空窗期裸 2x。
+
+**验收红线(在 §验证方法 P3-P4 之上)**:小额实跑触发一次真实 SL → HL 网页确认 reduce-only 平仓、撤残单、引擎派生 FLAT;
+对账触发滑点 vs 回测假设;再平衡改 size 时挂单同步更新。**触发/挂单链路不平不上量。**
