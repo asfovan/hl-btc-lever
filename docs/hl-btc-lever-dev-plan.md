@@ -200,7 +200,7 @@
 ## naked_stop 盘中触发(resting-stop)实现方案(2026-06-25;定档见策略档 §7.5)
 
 > 定档结论:naked_stop 阈值维持 **5%** 不动,执行口径由「收盘判定·次根开盘」改为「**盘中触发价成交**」。
-> 本节给执行架构,**尚未写生产代码**,按 P3 小额灰度验收后再上量。
+> **✅ 2026-06-25 已落地实盘**(见文末「落地状态」);本节为执行架构与设计记录。
 
 **为何不能靠加密轮询**:把 cron 从 15m/1h 提到 1min 仍受「只读已收盘 K」限制,且 1min 粒度对「15min 再跌 10 点」
 仍可慢一根;真正的盘中保护必须把触发权交给**交易所侧挂单**,bot 只负责维护这张单。
@@ -229,3 +229,19 @@ HL 客户端**已具备原语** `HyperliquidExchangeClient.place_trigger(symbol,
 
 **验收红线(在 §验证方法 P3-P4 之上)**:小额实跑触发一次真实 SL → HL 网页确认 reduce-only 平仓、撤残单、引擎派生 FLAT;
 对账触发滑点 vs 回测假设;再平衡改 size 时挂单同步更新。**触发/挂单链路不平不上量。**
+
+---
+
+**✅ 落地状态(2026-06-25)**
+
+- **已实现并实盘部署**:执行层 `bot/state_engine.py: _reconcile_sl_trigger`(每 tick 维护挂单),
+  `exchange/hl_account.py: open_sl_triggers`(对账真值源,frontendOpenOrders 过滤 reduce-only 卖出 SL),
+  `bot/state_store.py` FsmState 加 `sl_oid / sl_trigger / sl_size`(= 上文设计里的 `stop_oid` + 触发价/量),
+  卡片 `bot/reporting.py` 显示 `🛡SL挂单` 状态。`decide()` 的收盘 `stop_dn` **保留作兜底**(挂单失败时收盘仍出 TO_FLAT,
+  双保险)。重挂一律**先挂新后撤旧**(坑位③);单测 **66 passed**。部署 commit `1e6cde8` → VPS `/home/ubuntu/projects/hl-btc-lever`。
+- **✅ 实盘核对通过(挂单 + 幂等)**:LEVERED 期 HL 真挂出 reduce-only Stop Market @ `lev_entry×0.95`、size=持仓。
+  首挂(无单→补挂路径)与次 tick(已有单→匹配采纳、**不重挂不留孤儿**)均核对 OK
+  (oid `479146213651`,trigger `58046` = 61102×0.95,sz `0.01547` = 持仓)。
+- **⏳ 验收红线尚未全清(成交一环)**:上文「触发一次真实 SL 成交 → 确认平仓/撤残单/派生 FLAT + 对账触发滑点」
+  **待价格真实触及 `58046` 或手测小额触发**后才闭环;此前盘中保护链路的「成交」一环仅经单测、未经实盘 fill 验证。
+  追踪见 `docs/intrabar-naked-stop-rollout.md`。
