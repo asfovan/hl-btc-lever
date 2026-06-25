@@ -53,12 +53,12 @@ class HyperliquidAccountClient:
                          orders: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
         """挂在交易所的 reduce-only 卖出止损触发单(盘中实时 naked_stop 的真值源)。
 
-        从 frontendOpenOrders 过滤:coin==symbol ∧ 触发单 ∧ reduce_only ∧ 卖出(side=="A",平多)。
+        从 frontendOpenOrders 过滤:coin==symbol ∧ 止损触发单 ∧ reduce_only ∧ 卖出(side=="A",平多)。
         HL 无订单状态查询;触发单成交/撤销后即从 open_orders 消失 → 这正是 fail-closed 友好的对账依据
         (引擎据此自愈补挂/扫孤儿,不依赖"是否成交"探测)。
 
-        HL side 编码:"B"=bid=买、"A"=ask=卖。触发单字段:isTrigger / triggerPx / reduceOnly /
-        orderType(如 "Stop Market")。返回归一化行:
+        HL side 编码:"B"=bid=买、"A"=ask=卖。SL 字段可能表现为 orderType 含 Stop
+        或 tpsl=="sl";不能仅凭 isTrigger,否则会把 Take Profit 也当孤儿撤掉。返回归一化行:
           {"oid","trigger_px","sz","is_buy","reduce_only","order_type","cloid"}
         """
         rows = orders if orders is not None else self.open_orders()
@@ -66,10 +66,13 @@ class HyperliquidAccountClient:
         for o in rows or []:
             if str(o.get("coin")) != str(symbol):
                 continue
-            is_trigger = bool(o.get("isTrigger")) or "stop" in str(o.get("orderType", "")).lower()
+            order_type = str(o.get("orderType", ""))
+            tpsl = str(o.get("tpsl") or o.get("tpslType") or "").lower()
+            is_stop = tpsl == "sl" or "stop" in order_type.lower()
+            is_trigger = bool(o.get("isTrigger")) or bool(o.get("triggerPx")) or is_stop
             reduce_only = bool(o.get("reduceOnly"))
             is_buy = str(o.get("side")) == "B"
-            if not (is_trigger and reduce_only and not is_buy):
+            if not (is_trigger and is_stop and reduce_only and not is_buy):
                 continue
             out.append({
                 "oid": o.get("oid"),
@@ -77,7 +80,8 @@ class HyperliquidAccountClient:
                 "sz": _f(o.get("sz")),
                 "is_buy": is_buy,
                 "reduce_only": reduce_only,
-                "order_type": str(o.get("orderType", "")),
+                "order_type": order_type,
+                "tpsl": tpsl or None,
                 "cloid": o.get("cloid"),
             })
         return out

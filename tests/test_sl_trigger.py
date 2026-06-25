@@ -6,6 +6,7 @@
 from types import SimpleNamespace
 
 import bot.state_engine as se
+from exchange.hl_account import HyperliquidAccountClient
 from bot.state_store import FsmState
 
 
@@ -17,6 +18,22 @@ P = {"naked_stop": 0.05, "dust_notional_usd": 1.0}
 def _trigger(oid, px, sz):
     return {"oid": oid, "trigger_px": float(px), "sz": float(sz),
             "is_buy": False, "reduce_only": True, "order_type": "Stop Market", "cloid": None}
+
+
+def test_open_sl_triggers_filters_out_take_profit_triggers():
+    acct = HyperliquidAccountClient(info=None, account_address="0x0")
+    rows = acct.open_sl_triggers("BTC", orders=[
+        {"coin": "BTC", "oid": 1, "isTrigger": True, "orderType": "Stop Market",
+         "reduceOnly": True, "side": "A", "triggerPx": "95000", "sz": "0.01"},
+        {"coin": "BTC", "oid": 2, "isTrigger": True, "orderType": "Take Profit Market",
+         "reduceOnly": True, "side": "A", "triggerPx": "110000", "sz": "0.01"},
+        {"coin": "BTC", "oid": 3, "isTrigger": True, "orderType": "Trigger Market",
+         "tpsl": "tp", "reduceOnly": True, "side": "A", "triggerPx": "111000", "sz": "0.01"},
+        {"coin": "BTC", "oid": 4, "isTrigger": True, "orderType": "Trigger Market",
+         "tpsl": "sl", "reduceOnly": True, "side": "A", "triggerPx": "94000", "sz": "0.01"},
+    ])
+
+    assert [r["oid"] for r in rows] == [1, 4]
 
 
 class _FakeInfo:

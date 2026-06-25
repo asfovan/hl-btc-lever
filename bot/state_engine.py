@@ -83,6 +83,46 @@ def _positive(x: Optional[float]) -> bool:
     return x is not None and isinstance(x, (int, float)) and x == x and x > 0.0
 
 
+def _store_core(fs: FsmState):
+    return (
+        fs.state, fs.lev_entry, fs.flat_entry, fs.flat_low, fs.last_reb_key,
+        fs.sl_oid, fs.sl_trigger, fs.sl_size,
+    )
+
+
+def _recent_sl_exit_fill_price(account, oid, since_ms: Optional[int], now_ms: int,
+                               warnings) -> Optional[float]:
+    """SL 触发单已成交后,用真实 fill 均价修正 flat_entry。失败只告警并回退 close/price。"""
+    if oid is None:
+        return None
+    lookback_ms = 7 * 24 * 60 * 60 * 1000
+    start_ms = int(since_ms) if since_ms else int(now_ms - lookback_ms)
+    start_ms = max(0, start_ms - 60 * 60 * 1000)
+    try:
+        fills = account.user_fills_by_time(start_ms, int(now_ms + 60_000))
+    except Exception as exc:  # noqa: BLE001 - fill 回查失败不能阻断 reconcile
+        warnings.append(f"SL 触发成交价回查失败(用 close/price 兜底):{exc}")
+        return None
+
+    total_px_sz = 0.0
+    total_sz = 0.0
+    oid_s = str(oid)
+    for f in fills or []:
+        if str(f.get("coin")) != SYMBOL or str(f.get("oid")) != oid_s:
+            continue
+        px = _f(f.get("px")) or _f(f.get("avgPx")) or _f(f.get("price"))
+        if px <= 0:
+            continue
+        sz = _f(f.get("sz")) or 1.0
+        total_px_sz += px * sz
+        total_sz += sz
+    if total_sz > 0:
+        return total_px_sz / total_sz
+
+    warnings.append(f"SL 触发单 oid{oid} 已消失但未查到成交价 → flat_entry 用 close/price 兜底")
+    return None
+
+
 def _cold_start_action(mode: str, actual_state: str, store_missing: bool,
                        close: Optional[float], daily_ema21: Optional[float]) -> Optional[str]:
     """无 store + 无持仓的冷启动入场策略。
@@ -156,13 +196,18 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
     warnings = []
     if invalid_position:
         warnings.append(f"检测到 BTC {btc_direction or 'UNKNOWN'} 非多头持仓,策略只允许 LONG/FLAT → 本 tick 跳过(fail-closed)")
+    store_start = _store_core(fs)
 
     # 进场转移检测 → 设锚
     if actual_state == LEVERED and fs.state != LEVERED:
         fs.lev_entry = entry_px or price            # 进 LEVERED:锚=成交价(交易所 entry 近似)
     if actual_state == FLAT and fs.state != FLAT:
-        fs.flat_entry = close or price              # 进 FLAT:锚=清仓价
-        fs.flat_low = close or price
+        # 若 resting SL 盘中成交,下一拍只能从持仓看到 FLAT;flat_entry 必须回查真实成交价,
+        # 不能用这一拍 close/mark 代替,否则会漂移后续 TP 回补锚点。
+        fill = _recent_sl_exit_fill_price(account, fs.sl_oid, fs.updated_ms, now_ms, warnings) if live else None
+        exit_px = fill or close or price
+        fs.flat_entry = exit_px                     # 进 FLAT:锚=清仓价
+        fs.flat_low = exit_px
     if actual_state == LEVERED and not fs.lev_entry:
         fs.lev_entry = entry_px or price            # 冷启动已有仓:补锚
     if actual_state == FLAT and not fs.flat_entry:
@@ -218,6 +263,7 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
     sl_present: Optional[bool] = None   # None=report_only/将挂;True=resting 已就位;False=LEVERED 但缺失
     sl_oid: Optional[int] = None
     fail_closed = invalid_position or not signal_ready or (equity <= 0 and actual_state == LEVERED)
+    executed_live = False
     if invalid_position:
         exec_note = "异常持仓方向 → 维持当前态不动作(fail-closed)"
     elif not signal_ready:
@@ -234,19 +280,25 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
     else:
         exec_note = _execute(info, creds, base_url, action, reb_plan, fs, p,
                              equity=equity, price=price, close=close, warnings=warnings, store=store)
-        # 盘中实时 naked_stop:维护交易所 reduce-only SL 触发单(放在离散动作之后,确保新仓已存在)。
-        if not fail_closed:
-            sl = _reconcile_sl_trigger(account, creds, base_url, info, fs, p,
-                                       action=action, reb_executed=reb_plan is not None,
-                                       actual_state=actual_state, pos_qty=pos_qty,
-                                       cur_notional=cur_notional, price=price,
-                                       dust=p["dust_notional_usd"], warnings=warnings)
-            sl_present, sl_oid = sl["present"], sl["oid"]
+        executed_live = True
 
-    if live and not fail_closed:
+    # 盘中实时 naked_stop:保护单维护是执行层保险,不能被 EMA/K 线信号 fail-closed 一起挡掉。
+    # 离散交易动作没执行时传 HOLD,避免 reconcile 误以为本 tick 已经改仓。
+    if live and not invalid_position:
+        sl = _reconcile_sl_trigger(account, creds, base_url, info, fs, p,
+                                   action=action if executed_live else HOLD,
+                                   reb_executed=(reb_plan is not None and executed_live),
+                                   actual_state=actual_state, pos_qty=pos_qty,
+                                   cur_notional=cur_notional, price=price,
+                                   dust=p["dust_notional_usd"], warnings=warnings)
+        sl_present, sl_oid = sl["present"], sl["oid"]
+
+    store_changed = _store_core(fs) != store_start
+    if live and not invalid_position and (not fail_closed or store_changed):
         fs.updated_ms = now_ms
-        fs.ema_i = d_ema   # 当前日线 EMA21(供 dashboard 复算下穿触发/价差)
-        fs.c_i = close     # 当前收盘价
+        if signal_ready:
+            fs.ema_i = d_ema   # 当前日线 EMA21(供 dashboard 复算下穿触发/价差)
+            fs.c_i = close     # 当前收盘价
         store.save(fs)
 
     # NAV 时序落库:无论动作/是否 fail_closed,只要拿到有效权益(equity>0)就记一行,
@@ -386,8 +438,8 @@ def _reconcile_sl_trigger(account, creds, base_url, info, fs: FsmState, p, *,
         return {"present": None, "oid": None}
 
     # ---------- LEVERED:维护恰一张 reduce-only SL @ lev_entry×(1−ns)、size=仓位 ----------
-    if not _positive(fs.lev_entry) or not _positive(price) or not (eff_qty and eff_qty > 0):
-        warnings.append("⚠️ LEVERED 但缺 lev_entry/价格/仓位 → 无法维护 SL 挂单(下 tick 重试)")
+    if not _positive(fs.lev_entry) or not (eff_qty and eff_qty > 0):
+        warnings.append("⚠️ LEVERED 但缺 lev_entry/仓位 → 无法维护 SL 挂单(下 tick 重试)")
         return {"present": False, "oid": None}
 
     want_px = fs.lev_entry * (1.0 - ns)
@@ -416,8 +468,9 @@ def _reconcile_sl_trigger(account, creds, base_url, info, fs: FsmState, p, *,
         return {"present": False, "oid": None}
     place_px = float(round_price_for_side(want_px, rules.sz_decimals, "SELL", "STOP_MARKET"))
     place_sz = float(floor_to_step(eff_qty, rules.step_size))
-    if place_sz <= 0 or place_sz * price < float(HL_MIN_NOTIONAL):
-        warnings.append(f"⚠️ SL 挂单名义 ${place_sz*price:.2f} < HL最小 ${float(HL_MIN_NOTIONAL):.0f} → 跳过(碎单)")
+    notional_px = price if _positive(price) else want_px
+    if place_sz <= 0 or place_sz * notional_px < float(HL_MIN_NOTIONAL):
+        warnings.append(f"⚠️ SL 挂单名义 ${place_sz*notional_px:.2f} < HL最小 ${float(HL_MIN_NOTIONAL):.0f} → 跳过(碎单)")
         return {"present": False, "oid": None}
     try:
         resp = xchg().place_trigger(SYMBOL, is_buy=False, sz=place_sz,
