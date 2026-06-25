@@ -97,6 +97,8 @@ def render_status(
     rebalance_note: str = "",
     exec_note: str = "",
     warnings: Optional[list] = None,
+    sl_present: Optional[bool] = None,
+    sl_oid: Optional[int] = None,
 ) -> str:
     """渲染成 Telegram 友好的紧凑卡片。
 
@@ -118,10 +120,18 @@ def render_status(
         roe = (unrealized_pnl / margin) if (margin and unrealized_pnl is not None) else None
         stop_px = lev_entry * (1 - naked_stop) if lev_entry else None
         lines.append(f"🟢 LEVERED @{_px(entry_px)} {_money_signed(unrealized_pnl)} {_pct(roe, signed=True)}")
+        # 盘中实时 naked_stop:续跌阈值现在是挂在交易所的 reduce-only SL 触发单(非次根成交)。
+        sl_label = f"🛡续跌{naked_stop * 100:.0f}%SL"
         lines.extend(_trigger_block(close, [
-            (f"续跌{naked_stop * 100:.0f}%", stop_px),
+            (sl_label, stop_px),
             ("下穿EMA21", daily_ema21),
         ]))
+        if sl_present is True:
+            lines.append(f"      🛡 SL挂单已就位 oid{sl_oid}")
+        elif sl_present is False:
+            lines.append("      ⚠️ SL挂单缺失(收盘 stop_dn 兜底,下 tick 重挂)")
+        else:
+            lines.append("      🛡 SL挂单:report_only 将挂(未下单)")
         lines.append(f"      🚨 强平 {_money(liq_price, 0)} ·距离 {_pct(dist_to_liq)}")
     else:
         tp_px = flat_entry * (1 - tp) if flat_entry else None

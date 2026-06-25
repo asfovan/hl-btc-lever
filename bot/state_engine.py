@@ -140,6 +140,7 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
     equity = account.equity_nav(st_raw)
     btc = next((q for q in positions if q.get("symbol") == SYMBOL), None)
     cur_notional = _f(btc.get("notional_usdt")) if btc else 0.0
+    pos_qty = _f(btc.get("quantity")) if btc else 0.0
     liq_price = _f(btc.get("liquidation_price")) if btc else 0.0
     entry_px = _f(btc.get("entry_price")) if btc else 0.0
     upnl = _f(btc.get("unrealized_pnl")) if btc else 0.0
@@ -214,6 +215,8 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
 
     # --- 执行 ---
     exec_note = ""
+    sl_present: Optional[bool] = None   # None=report_only/将挂;True=resting 已就位;False=LEVERED 但缺失
+    sl_oid: Optional[int] = None
     fail_closed = invalid_position or not signal_ready or (equity <= 0 and actual_state == LEVERED)
     if invalid_position:
         exec_note = "异常持仓方向 → 维持当前态不动作(fail-closed)"
@@ -226,9 +229,19 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
             exec_note = f"[report_only] 将再平衡 {reb_plan[0]} {abs(reb_plan[1]):.5f} BTC ({reb_plan[2]:+.0f}U)"
         else:
             exec_note = "[report_only] 无动作"
+        if actual_state == LEVERED and _positive(fs.lev_entry):
+            exec_note += f" · 将挂 reduce-only SL @{fs.lev_entry*(1-p['naked_stop']):,.0f}(sz~{pos_qty:.5f})"
     else:
         exec_note = _execute(info, creds, base_url, action, reb_plan, fs, p,
                              equity=equity, price=price, close=close, warnings=warnings, store=store)
+        # 盘中实时 naked_stop:维护交易所 reduce-only SL 触发单(放在离散动作之后,确保新仓已存在)。
+        if not fail_closed:
+            sl = _reconcile_sl_trigger(account, creds, base_url, info, fs, p,
+                                       action=action, reb_executed=reb_plan is not None,
+                                       actual_state=actual_state, pos_qty=pos_qty,
+                                       cur_notional=cur_notional, price=price,
+                                       dust=p["dust_notional_usd"], warnings=warnings)
+            sl_present, sl_oid = sl["present"], sl["oid"]
 
     if live and not fail_closed:
         fs.updated_ms = now_ms
@@ -258,6 +271,7 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
         entry_px=entry_px, unrealized_pnl=upnl, leverage=p["leverage"],
         tp=p["tp"], sl=p["sl"], naked_stop=p["naked_stop"],
         rebalance_note=reb_note, exec_note=exec_note, warnings=warnings,
+        sl_present=sl_present, sl_oid=sl_oid,
     )
     return out
 
@@ -313,6 +327,113 @@ def _execute(info, creds, base_url, action, reb_plan, fs: FsmState, p, *, equity
             resp = xchg.market_close(SYMBOL, sz)      # 减仓(reduce-only 语义由 close 提供)
         return f"已再平衡 {side} {abs(sz):.5f} BTC ({delta:+.0f}U)"
     return "无动作"
+
+
+def _reconcile_sl_trigger(account, creds, base_url, info, fs: FsmState, p, *,
+                          action, reb_executed, actual_state, pos_qty, cur_notional,
+                          price, dust, warnings) -> Dict[str, Any]:
+    """盘中实时 naked_stop:维护 LEVERED 期挂在 HL 的 reduce-only SL 触发单(执行层,不进 decide())。
+
+    不变量:LEVERED ⇔ 恰有一张 reduce-only 卖出 SL 触发单 @ lev_entry×(1−ns)、size=仓位;FLAT ⇔ 无。
+    真值源 = 交易所 open_sl_triggers(HL 无订单状态查询,成交/撤销即消失 → fail-closed 友好)。
+      - 无匹配 → 补挂(自愈);size 漂移/价漂移/孤儿 → 先挂新后撤旧;FLAT → 撤所有、清锚。
+      - 补挂失败不崩 tick:loud 告警、sl_oid=None、下 tick 重试;收盘 stop_dn(decide 保留)兜底覆盖。
+    成交免检测:SL 触发单盘中成交 → 下 tick 持仓=FLAT → 引擎照常设 FLAT 锚 + 本函数清残锚(与现有哲学同)。
+
+    只读 open_sl_triggers 走既有 info 传输(廉价);仅在真正 place/cancel 时才惰性建 SDK Exchange
+    客户端(保住常态 HOLD tick 不付第二次下单连接的成本)。返回 {present, oid} 供卡片渲染。
+    """
+    ns = p["naked_stop"]
+    # 动作后持仓可能变更 → 以交易所真值重判生效态/仓位;常态 HOLD 复用 tick 起始读数(省一次查询)。
+    eff_state, eff_qty = actual_state, pos_qty
+    if action != HOLD or reb_executed:
+        try:
+            st2 = account.user_state()
+            pos2 = account.positions(st2)
+            btc2 = next((q for q in pos2 if q.get("symbol") == SYMBOL), None)
+            n2 = _f(btc2.get("notional_usdt")) if btc2 else 0.0
+            dir2 = str(btc2.get("direction") or "").upper() if btc2 else ""
+            eff_state = LEVERED if (n2 > dust and dir2 == "LONG") else FLAT
+            eff_qty = _f(btc2.get("quantity")) if btc2 else 0.0
+        except Exception as exc:  # noqa: BLE001 - 重读失败不阻断,退回 tick 起始读数
+            warnings.append(f"SL 维护:动作后重读持仓失败(用起始读数):{exc}")
+
+    try:
+        triggers = account.open_sl_triggers(SYMBOL)
+    except Exception as exc:  # noqa: BLE001 - 读挂单失败 → 本 tick 不维护,下 tick 重试
+        warnings.append(f"SL 维护:读取挂单失败(跳过本 tick):{exc}")
+        return {"present": None, "oid": fs.sl_oid}
+
+    _xc: Dict[str, Any] = {}
+    def xchg():
+        if "x" not in _xc:
+            from exchange.hl_exchange import HyperliquidExchangeClient
+            _xc["x"] = HyperliquidExchangeClient(creds, base_url)
+        return _xc["x"]
+
+    def _cancel(oid) -> None:
+        try:
+            xchg().cancel(SYMBOL, int(oid))
+        except Exception as exc:  # noqa: BLE001 - 撤单失败不吞,告警续行
+            warnings.append(f"SL 维护:撤单 oid{oid} 失败:{exc}")
+
+    # ---------- FLAT:任何残留 SL 都是孤儿(被触发成交 或 cross_dn 平掉)→ 全撤、清锚 ----------
+    if eff_state != LEVERED:
+        for t in triggers:
+            _cancel(t.get("oid"))
+        if triggers or fs.sl_oid is not None:
+            fs.sl_oid = fs.sl_trigger = fs.sl_size = None
+        return {"present": None, "oid": None}
+
+    # ---------- LEVERED:维护恰一张 reduce-only SL @ lev_entry×(1−ns)、size=仓位 ----------
+    if not _positive(fs.lev_entry) or not _positive(price) or not (eff_qty and eff_qty > 0):
+        warnings.append("⚠️ LEVERED 但缺 lev_entry/价格/仓位 → 无法维护 SL 挂单(下 tick 重试)")
+        return {"present": False, "oid": None}
+
+    want_px = fs.lev_entry * (1.0 - ns)
+    tol_px = max(1.0, want_px * 0.002)      # 价匹配容差(~ 一两个 tick)
+    tol_sz = max(eff_qty * 0.002, 1e-9)     # 量匹配容差(再平衡改仓位 → 超容差则重挂)
+    match = next((t for t in triggers
+                  if abs(t["trigger_px"] - want_px) <= tol_px
+                  and t["sz"] > 0 and abs(t["sz"] - eff_qty) <= tol_sz), None)
+
+    if match is not None:
+        # 已就位:采纳真值、撤掉其余孤儿。
+        fs.sl_oid = match.get("oid")
+        fs.sl_trigger = match.get("trigger_px")
+        fs.sl_size = match.get("sz")
+        for t in triggers:
+            if t.get("oid") != fs.sl_oid:
+                _cancel(t.get("oid"))
+        return {"present": True, "oid": fs.sl_oid}
+
+    # 需(重)挂:先挂新,再撤所有旧单(size 陈旧/价漂移/孤儿)。
+    from exchange.exchange_rules import ExchangeRulesBook, floor_to_step, round_price_for_side, HL_MIN_NOTIONAL
+    try:
+        rules = ExchangeRulesBook(info.meta()).get(SYMBOL)
+    except Exception as exc:  # noqa: BLE001
+        warnings.append(f"⚠️ SL 维护:读规则失败,补挂跳过(下 tick 重试):{exc}")
+        return {"present": False, "oid": None}
+    place_px = float(round_price_for_side(want_px, rules.sz_decimals, "SELL", "STOP_MARKET"))
+    place_sz = float(floor_to_step(eff_qty, rules.step_size))
+    if place_sz <= 0 or place_sz * price < float(HL_MIN_NOTIONAL):
+        warnings.append(f"⚠️ SL 挂单名义 ${place_sz*price:.2f} < HL最小 ${float(HL_MIN_NOTIONAL):.0f} → 跳过(碎单)")
+        return {"present": False, "oid": None}
+    try:
+        resp = xchg().place_trigger(SYMBOL, is_buy=False, sz=place_sz,
+                                    trigger_px=place_px, tpsl="sl", reduce_only=True)
+        new_oid = resp.get("orderId")
+    except Exception as exc:  # noqa: BLE001 - 补挂失败:不崩 tick,告警 + 兜底
+        warnings.append(f"⚠️ SL 触发单补挂失败:{exc}(敞口暂无盘中保护,下 tick 重试;收盘 stop_dn 兜底)")
+        fs.sl_oid = None
+        return {"present": False, "oid": None}
+    for t in triggers:                     # 先挂新后撤旧 → 无瞬时裸奔
+        if t.get("oid") != new_oid:
+            _cancel(t.get("oid"))
+    fs.sl_oid = new_oid
+    fs.sl_trigger = place_px
+    fs.sl_size = place_sz
+    return {"present": True, "oid": new_oid}
 
 
 def main(argv=None):

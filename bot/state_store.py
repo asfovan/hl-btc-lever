@@ -32,6 +32,15 @@ class FsmState:
     # 只存当前值、不留历史。旧文件缺键 → None(dataclass 默认)。
     ema_i: Optional[float] = None
     c_i: Optional[float] = None
+    # 盘中实时 naked_stop:LEVERED 期挂在 HL 的 reduce-only SL 触发单锚点(执行层,非回测元数据)。
+    # 真值仍是交易所挂单(open_sl_triggers);这里只缓存 oid/价/量用于对账与去重。
+    #   sl_oid      resting SL 触发单的 HL order id(撤单/对账;无单=None)
+    #   sl_trigger  挂单触发价 = lev_entry×(1−naked_stop)(漂移检测;再平衡不移)
+    #   sl_size     挂单数量 = 当时仓位 BTC(再平衡改仓位 → size 陈旧需重挂)
+    # 旧文件缺键 → None(dataclass 默认),向后兼容、无迁移。
+    sl_oid: Optional[int] = None
+    sl_trigger: Optional[float] = None
+    sl_size: Optional[float] = None
 
     def validate(self) -> None:
         if self.state not in STATES:

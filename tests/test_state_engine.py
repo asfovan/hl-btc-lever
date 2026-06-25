@@ -142,6 +142,25 @@ def test_missing_ema_does_not_advance_rebalance_key(tmp_path, monkeypatch):
     assert json.loads(store_path.read_text(encoding="utf-8")) == initial
 
 
+def test_report_only_levered_shows_sl_intent_no_place_no_persist(tmp_path, monkeypatch):
+    cfg_path, store_path = _write_config(tmp_path, execution_target="mainnet")
+    initial = {"state": "LEVERED", "lev_entry": 100.0, "flat_entry": None, "flat_low": None,
+               "last_reb_key": 0, "updated_ms": None}
+    store_path.write_text(json.dumps(initial, ensure_ascii=False), encoding="utf-8")
+    _patch_engine(
+        monkeypatch,
+        positions=[{"symbol": "BTC", "direction": "LONG", "notional_usdt": 200.0,
+                    "quantity": 2.0, "liquidation_price": 50.0, "entry_price": 100.0}],
+    )
+
+    out = se.run_once(str(cfg_path), execute=False)  # report_only
+
+    assert "将挂 reduce-only SL @95" in out          # 续跌 5% → 100×0.95
+    assert "report_only 将挂" in out                  # 卡片 SL 状态行
+    # report_only 不持久化(store 不变)
+    assert json.loads(store_path.read_text(encoding="utf-8")) == initial
+
+
 def test_short_position_fail_closed_and_does_not_persist_state(tmp_path, monkeypatch):
     cfg_path, store_path = _write_config(tmp_path, execution_target="mainnet")
     _patch_engine(
