@@ -39,7 +39,7 @@ strategy:
 # ── 执行(none = report_only 安全姿态;mainnet + --execute 才真下单)──
 execution:
   # none / mainnet
-  execution_target: mainnet
+  execution_target: none
   # HL agent wallet 凭据(从 hl-alpha 复用,不入库)
   mainnet_env: configs/.env.mainnet
   # FSM 锚点持久化
