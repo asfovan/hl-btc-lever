@@ -34,7 +34,10 @@ TP=4% / SL=3% / naked_stop=5%`,base=15m)与机制详见策略档(§4 文档地�
 > 适配层走「副本 + 手动同步」。曾评估「合并单仓 + 共享数据网关」均否决(伪复用 + 违背独立性,详见 memory)。
 >
 > 本腿与囤币腿**同源信号**(同一套 A 下穿日线 EMA21 / B 续跌 / TP / SL,参数逐项相同),但**两账户各自
-> 执行、资金不互通**;**唯一结构分歧 = TP 后去向**:囤币腿回 1x 裸多,本腿直回 2.0x(纯二态)。
+> 执行、资金不互通**。⚠️ 原写「唯一结构分歧 = TP 后去向:囤币腿回 1x 裸多」已过期——囤币腿自
+> 2026-07-16 起定档 `unhedge_2x`(现货 1x + 永续多 1x ≈ 2x),两腿默认态都是 ~2x。真正的分歧是:
+> ① 计价本位相反(囤币腿币本位/本腿 U 本位);② 避险态囤币腿留着现货、本腿全卖光持 U;
+> ③ 本腿 LEVERED 态每 1h 再平衡维持恒定 2.0x,囤币腿不做任何再平衡。详见策略档 §7.1。
 > **主观避顶是生存前提**:V-D 深熊里也会回撤(−49%,只是"少还一半"非"不还"),**接近牛顶须人工关停
 > 本账户**;囤币腿照常吃熊(关停只作用于本杠杆腿账户)。
 
@@ -187,6 +190,10 @@ V-D 深熊里也会回撤 **−49%**(策略档 §7.4:"少还一半"不是"不还
   `docs/backtest-result/2026-06-1X_*.md`、`rules/backtest-logic.md`);调参回该仓。
 - HL 交易所层参考实现 + HL 差异完整清单:姊妹仓 `hl-alpha`(`exchange/`、`docs/hl-alpha-dev-plan.md`)。
 - 执行层蓝本(下单语义 / watcher 加固 / VPS 运行架构):`binance-futures-bot`(`AGENTS.md` + `rules/`)。
-- 囤币腿(同源信号、双桶之桶一):`hl-btc-hodl`(`docs/btc_hodl_hedge_strategy_locked.md`)。
+- 策略母档(本腿衍化来源、所有「囤币档」引用的出处):`btc-hodl`
+  (`docs/btc_hodl_hedge_strategy.md`,OKX 囤币腿 v2)。
+- 同族 HL 囤币腿:`hl-btc-hodl`(`docs/hl-btc-hodl-strategy.md`)。原引用的
+  `btc_hodl_hedge_strategy_locked.md` 在该仓 git 历史中从未存在;「双桶之桶一」的配对
+  也未被该仓确认,按同族参照对待,不作机制出处。
 - **Telegram 不归本仓**:本仓不含 Telegram 代码,播报 = 脚本 stdout 被本机 songshu 网关逐字转发
   (接线见蓝本 `rules/telegram-songshu.md`);本仓只负责 stdout 干净可读。

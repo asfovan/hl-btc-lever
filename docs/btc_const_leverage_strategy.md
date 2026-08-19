@@ -1,10 +1,14 @@
 # BTC 恒定杠杆做多策略 — 设计/回测档 v2(杠杆腿权威档)
 
 > 状态:**🔒 生产形态 = V-D 纯二态收割(2026-06-12 回测敲定,见 §7)**:恒定 2.0x + 撤退/收割状态机,
-> 跑在独立账户上(双桶部署的「杠杆腿」,囤币腿见 `~/projects/hl-btc-hodl/docs/hl-btc-hodl-strategy.md`,两账户资金不互通)。
-> 注:本档凡引「囤币档 §2.1」的**机制详解**(下穿判据、SL 锚最低点的理由),出处是 OKX 腿的
-> `~/projects/btc-hodl/docs/btc_hodl_hedge_strategy.md` §2.1 —— 同族策略的详解只在那份里维护;
-> HL 囤币腿档只写判据不重复论证。两份的 BTC 状态机同族,当前都定档 `unhedge_2x`。
+> 跑在独立账户上,与囤币腿资金不互通。
+> **本档所有「囤币档」引用 = `~/projects/btc-hodl/docs/btc_hodl_hedge_strategy.md`(OKX 囤币腿,v2)。**
+> 本腿是它的衍化仓:V-D 状态机由该档状态机长仓移植、参数「囤币 v2 原样移植」、§0.1 桶一参照数字
+> 与 §2.1 机制详解(下穿判据、SL 为何锚最低点)均出自该档。
+> ⚠️ 另有一份 HL 囤币腿 `~/projects/hl-btc-hodl/docs/hl-btc-hodl-strategy.md`(同族、亦定档
+> `unhedge_2x`)。本仓 `AGENTS.md` 称其为「双桶之桶一」,但**该配对未被 hl-btc-hodl 侧确认**
+> (其 AGENTS/策略档从未提及本腿),原引用指向的 `btc_hodl_hedge_strategy_locked.md` 在该仓
+> git 历史中亦从未存在。故本档不把它当作机制出处,只作同族参照。
 > **本档是杠杆腿的唯一权威文档**;§1–6 的纯恒定杠杆(死扛)降级为 V-D 的 LEVERED 态机制底座 + 基线对照。
 > 回测报告:V-D 裁决 `docs/backtest-result/2026-06-12_btc_dual_bucket.md`(脚本 `scripts/btc_dual_bucket.py`);
 > 纯恒定基线 `docs/backtest-result/2026-06-10_btc_const_lev_2x.md`(脚本 `scripts/btc_const_lev_2x.py`)。
