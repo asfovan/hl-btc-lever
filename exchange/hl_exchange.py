@@ -110,9 +110,17 @@ class HyperliquidExchangeClient:
         return out
 
     def market_close(self, symbol: str, sz: Optional[float] = None, slippage: float = 0.01) -> Dict[str, Any]:
-        """市价平仓(sz=None 全平)。"""
+        """市价平仓(sz=None 全平)。
+
+        与 market_open 对称的成交防御(审计 L-01):IOC 零成交(resting/无量)一律抛错,
+        绝不让调用方把「没平掉」当「已全平」。部分成交返回正常,由调用方按 executedQty
+        对账真仓(引擎侧 TO_FLAT 会重读持仓校验残仓)。
+        """
         resp = self.exchange.market_close(symbol, sz, None, float(slippage))
-        return _unwrap_order_response(resp)
+        out = _unwrap_order_response(resp)
+        if out["resting"] or out["executedQty"] is None:
+            raise HlOrderError(f"market_close did not fill: {resp!r}")
+        return out
 
     def place_trigger(
         self,

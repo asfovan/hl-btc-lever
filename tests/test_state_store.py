@@ -28,3 +28,19 @@ def test_load_legacy_file_without_ema(tmp_path):
     assert st is not None
     assert st.ema_i is None and st.c_i is None
     assert st.lev_entry == 62000.0
+
+
+def test_load_ignores_unknown_keys(tmp_path):
+    """L-07:未来版本写入的未知键在回滚后不得崩老引擎。"""
+    import json
+    from bot.state_store import StateStore, FsmState
+
+    path = tmp_path / "fsm_state.json"
+    path.write_text(json.dumps({
+        "state": "LEVERED", "lev_entry": 100.0,
+        "some_future_key": {"nested": True},
+    }), encoding="utf-8")
+    st = StateStore(path).load()
+    assert isinstance(st, FsmState)
+    assert st.state == "LEVERED" and st.lev_entry == 100.0
+    assert st.pending_retreat is False  # 缺失键走默认

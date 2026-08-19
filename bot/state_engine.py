@@ -86,7 +86,7 @@ def _positive(x: Optional[float]) -> bool:
 def _store_core(fs: FsmState):
     return (
         fs.state, fs.lev_entry, fs.flat_entry, fs.flat_low, fs.last_reb_key,
-        fs.sl_oid, fs.sl_trigger, fs.sl_size,
+        fs.sl_oid, fs.sl_trigger, fs.sl_size, fs.pending_retreat,
     )
 
 
@@ -216,6 +216,8 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
     # FLAT 期跟踪最低收盘(SL 锚)
     if actual_state == FLAT and close and fs.flat_low:
         fs.flat_low = min(fs.flat_low, close)
+    if actual_state == FLAT and fs.pending_retreat:
+        fs.pending_retreat = False          # 真仓已归零,撤退完成(L-01)
     fs.state = actual_state
 
     # --- 决策 ---
@@ -234,15 +236,19 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
         if action == HOLD and cold_action is not None:
             action = cold_action
             warnings.append(f"冷启动策略 {p['cold_start']} → 首次入场 2x")
+        # L-01:上一 tick 的撤退未完成(零成交/部分成交/执行中断)→ 补撤退。
+        # cross_dn 边沿已过不会重发,这里靠持久化意图重试;真仓 FLAT 时已在上方清零。
+        if action == HOLD and actual_state == LEVERED and fs.pending_retreat:
+            action = TO_FLAT
+            warnings.append("⚠️ 上一 tick 撤退未完成(残仓仍在)→ 本 tick 补撤退")
 
     # --- 再平衡判定(仅 LEVERED 持仓;HOLD 时维持/恢复 2x 敞口) ---
     reb_note = ""
     reb_plan = None  # (side, sz, delta_usd)
     if signal_ready and actual_state == LEVERED and action == HOLD:
-        if cur_notional <= p["dust_notional_usd"] and equity > 0:
-            reb_plan = rebalance_order(cur_notional, equity, price, leverage=p["leverage"])
-            reb_note = "初始/恢复开仓到 2x" if reb_plan else ""
-        elif needs_rebalance(now_ms, fs.last_reb_key, p["rebalance_seconds"]):
+        # (L-04)原「初始/恢复开仓到 2x」分支不可达已删:actual_state==LEVERED 蕴含
+        # notional>dust;FLAT 态入场由 TP/SL/cold_start 覆盖,部分成交由本再平衡补齐。
+        if needs_rebalance(now_ms, fs.last_reb_key, p["rebalance_seconds"]):
             reb_plan = rebalance_order(cur_notional, equity, price, leverage=p["leverage"],
                                        band=p["rebalance_band"], min_change_usd=p["rebalance_min_change_usd"])
             reb_note = (f"周期边界再平衡 → {reb_plan[0]} {reb_plan[2]:+.0f}U" if reb_plan
@@ -268,6 +274,8 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
         exec_note = "异常持仓方向 → 维持当前态不动作(fail-closed)"
     elif not signal_ready:
         exec_note = "日线EMA21/价格未预热或缺失 → 维持当前态不动作(fail-closed)"
+    elif equity <= 0 and actual_state == LEVERED:
+        exec_note = "权益读数 ≤0 → 维持当前态不动作(fail-closed)"   # L-06:显式分支,不再靠告警字符串匹配
     elif not live:
         if action != HOLD:
             exec_note = f"[report_only] 将执行 {action}"
@@ -278,8 +286,17 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
         if actual_state == LEVERED and _positive(fs.lev_entry):
             exec_note += f" · 将挂 reduce-only SL @{fs.lev_entry*(1-p['naked_stop']):,.0f}(sz~{pos_qty:.5f})"
     else:
-        exec_note = _execute(info, creds, base_url, action, reb_plan, fs, p,
-                             equity=equity, price=price, close=close, warnings=warnings, store=store)
+        if action == TO_FLAT:
+            fs.pending_retreat = True       # L-01:先持久化撤退意图;真仓归零/全平确认后清零
+        try:
+            exec_note = _execute(info, creds, base_url, account, action, reb_plan, fs, p,
+                                 equity=equity, price=price, close=close, warnings=warnings)
+        except Exception:
+            if action == TO_FLAT:
+                # 执行中断也不能吞掉边沿信号:保住 pending_retreat 再抛(下 tick 补撤退)。
+                fs.updated_ms = now_ms
+                store.save(fs)
+            raise
         executed_live = True
 
     # 盘中实时 naked_stop:保护单维护是执行层保险,不能被 EMA/K 线信号 fail-closed 一起挡掉。
@@ -328,10 +345,11 @@ def run_once(config_path: str = "configs/config.yaml", execute: bool = False) ->
     return out
 
 
-def _execute(info, creds, base_url, action, reb_plan, fs: FsmState, p, *, equity, price, close, warnings, store) -> str:
-    """真下单(live)。返回执行说明。失败抛错由调用方/cron 捕获。"""
-    if warnings and any("fail-closed" in w for w in warnings):
-        return "异常旗标存在 → 跳过执行(fail-closed)"
+def _execute(info, creds, base_url, account, action, reb_plan, fs: FsmState, p, *, equity, price, close, warnings) -> str:
+    """真下单(live)。返回执行说明。失败抛错由调用方/cron 捕获。
+
+    (L-06)fail-closed 拦截全部由调用点的显式分支完成,此处不再做告警字符串匹配。
+    """
     # 无下单意图(HOLD 且无再平衡)→ 短路返回,不构造下单 client、不发网络请求。
     # 韧性:常态 FLAT/LEVERED·HOLD tick 不再依赖第二次 HL API 连接,瞬时超时不会把"无动作"崩成 script failed。
     if action == HOLD and reb_plan is None:
@@ -348,8 +366,21 @@ def _execute(info, creds, base_url, action, reb_plan, fs: FsmState, p, *, equity
 
     L = p["leverage"]
     if action == TO_FLAT:
-        resp = xchg.market_close(SYMBOL)              # 全平持 U → FLAT(SDK 用实盘 szi,无需取整)
+        resp = xchg.market_close(SYMBOL)              # 全平持 U → FLAT(零成交已在 market_close 抛错)
         fill = _f(resp.get("avgPrice")) or close or price
+        # (L-01)成交校验:重读真仓;残仓 > dust 说明只部分成交 → 不置 FLAT 锚、保留
+        # pending_retreat,下一 tick 补撤退(该 tick 也不会再平衡回 2x,因 action=TO_FLAT)。
+        try:
+            st2 = account.user_state()
+            btc2 = next((q for q in account.positions(st2) if q.get("symbol") == SYMBOL), None)
+            residual = _f(btc2.get("notional_usdt")) if btc2 else 0.0
+        except Exception as exc:  # noqa: BLE001 - 重读失败按最坏情况处理:不置 FLAT 锚
+            warnings.append(f"⚠️ 全平后重读真仓失败({exc})→ 保守视为未平尽,下 tick 补撤退")
+            return f"已发全平单(成交 {fill:.1f}),但真仓未确认 → 保留撤退意图"
+        if residual > p["dust_notional_usd"]:
+            warnings.append(f"⚠️ 全平只部分成交,残仓 ~${residual:.0f} → 不置 FLAT 锚,下 tick 补撤退")
+            return f"部分成交(残仓 ~${residual:.0f})→ 撤退未完成"
+        fs.pending_retreat = False
         fs.state = FLAT
         fs.flat_entry = fill
         fs.flat_low = fill
@@ -363,7 +394,11 @@ def _execute(info, creds, base_url, action, reb_plan, fs: FsmState, p, *, equity
         fill = _f(resp.get("avgPrice")) or price
         fs.state = LEVERED
         fs.lev_entry = fill
-        return f"已买回 {L:.1f}x(名义 ~${sz*price:.0f},成交 {fill:.1f})"
+        filled_qty = _f(resp.get("executedQty"))       # (L-05)按实际成交量对账
+        note = ""
+        if filled_qty and filled_qty < sz * 0.999:
+            note = f";部分成交 {filled_qty:.5f}/{sz:.5f},下一 tick 再平衡补齐"
+        return f"已买回 {L:.1f}x(名义 ~${sz*price:.0f},成交 {fill:.1f}{note})"
     if reb_plan is not None:
         side, raw_sz, delta = reb_plan
         sz = _round_sz(raw_sz)
@@ -377,7 +412,11 @@ def _execute(info, creds, base_url, action, reb_plan, fs: FsmState, p, *, equity
                 fs.lev_entry = _f(resp.get("avgPrice")) or price
         else:
             resp = xchg.market_close(SYMBOL, sz)      # 减仓(reduce-only 语义由 close 提供)
-        return f"已再平衡 {side} {abs(sz):.5f} BTC ({delta:+.0f}U)"
+        filled_qty = _f(resp.get("executedQty"))       # (L-05)部分成交注记;缺口由下一边界补齐
+        note = ""
+        if filled_qty and filled_qty < sz * 0.999:
+            note = f";部分成交 {filled_qty:.5f}/{sz:.5f}"
+        return f"已再平衡 {side} {abs(sz):.5f} BTC ({delta:+.0f}U{note})"
     return "无动作"
 
 

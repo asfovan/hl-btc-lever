@@ -135,16 +135,30 @@ class _Boom:
 
 def test_execute_hold_no_rebalance_short_circuits_no_network():
     # action=HOLD 且 reb_plan=None → 必须直接返回"无动作",绝不构造 client/发网络。
-    # 传入会爆炸的哨兵当 info/creds/base_url:守卫生效则它们永不被触碰。
-    out = _execute(_Boom(), _Boom(), _Boom(), HOLD, None, FsmState(),
+    # 传入会爆炸的哨兵当 info/creds/base_url/account:守卫生效则它们永不被触碰。
+    out = _execute(_Boom(), _Boom(), _Boom(), _Boom(), HOLD, None, FsmState(),
                    {"leverage": 2.0}, equity=100.0, price=64000.0, close=64000.0,
-                   warnings=[], store=None)
+                   warnings=[])
     assert out == "无动作"
 
 
-def test_execute_fail_closed_flag_short_circuits_before_network():
-    # fail-closed 旗标在守卫之前 → 同样不碰网络。
-    out = _execute(_Boom(), _Boom(), _Boom(), TO_LEVER, None, FsmState(),
-                   {"leverage": 2.0}, equity=100.0, price=64000.0, close=64000.0,
-                   warnings=["xxx fail-closed yyy"], store=None)
-    assert "fail-closed" in out
+# (L-06)原「fail-closed 字符串匹配守卫」已按审计移除;
+# 权益异常的拦截改为 run_once 调用点的显式分支,见 test_state_engine.py::
+# test_equity_nonpositive_blocks_execution_explicitly。
+
+
+def test_market_close_zero_fill_raises():
+    """L-01a:market_close IOC 零成交(resting/无量)必须抛错,与 market_open 对称。"""
+    import pytest
+    from exchange.hl_exchange import HyperliquidExchangeClient, HlOrderError
+
+    client = HyperliquidExchangeClient.__new__(HyperliquidExchangeClient)
+
+    class _FakeSdk:
+        def market_close(self, *a, **k):
+            return {"status": "ok", "response": {"type": "order",
+                    "data": {"statuses": [{"resting": {"oid": 7}}]}}}
+
+    client.exchange = _FakeSdk()
+    with pytest.raises(HlOrderError, match="did not fill"):
+        client.market_close("BTC")

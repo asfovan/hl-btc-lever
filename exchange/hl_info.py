@@ -491,6 +491,19 @@ class HyperliquidInfoClient:
             raise
 
         merged = self._merge_klines(cached, fresh, limit)
+        # 【防线2 补全,审计 L-03】合并输出必须连续:服务端 fresh 自带的洞不得喂给
+        # 指标层,也不得写回缓存(否则 HL 持续缺根时每 tick 都在喂洞)。回退语义与
+        # 防线 3 一致:有足够新的暖缓存则用之,否则抛错跳过本 tick。
+        if not self._klines_contiguous(merged, interval_ms):
+            fallback_fresh_enough = interval_ms <= 0 or (
+                current_open_ms - cached_latest_open <= 2 * interval_ms
+            )
+            if use_stale_cache_on_error and warm and fallback_fresh_enough:
+                return cached[-limit:]
+            raise RuntimeError(
+                f"{symbol} {interval} klines non-contiguous after merge "
+                f"(server-side hole?); refusing to feed EMA/signal layer"
+            )
         self._write_kline_cache(cache_path, symbol, interval, merged)
         return merged
 

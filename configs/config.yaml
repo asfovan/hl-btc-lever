@@ -1,5 +1,7 @@
 # hl-btc-lever 配置 — BTC 恒定杠杆腿(U 本位,V-D 纯二态收割)
 # 策略段是 binance-backtest 锁定参数的镜像;改参须回回测仓走回测三段,禁止本仓直接调参。
+# ⚠️ 该纪律已代码化(2026-08-18 审计 L-02):execution_target=mainnet 时 bot/config.py 的
+# PRODUCTION_LOCKED 逐项硬断言锁定参数,偏离即拒绝启动;数值键解析失败一律抛错,不回默认值。
 
 # ── 策略参数(🔒 回测锁定,镜像 btc_const_leverage_strategy.md §7.2) ──
 strategy:

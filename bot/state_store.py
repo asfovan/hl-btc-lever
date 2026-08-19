@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Optional
 
@@ -41,6 +41,9 @@ class FsmState:
     sl_oid: Optional[int] = None
     sl_trigger: Optional[float] = None
     sl_size: Optional[float] = None
+    # 撤退意图锚(审计 L-01):TO_FLAT 决策已发出但真仓尚未归零(零成交/部分成交/执行中断)。
+    # cross_dn 是边沿触发、错过不重发;此标志让引擎在下一 tick 继续补撤退,直到真仓 FLAT 才清零。
+    pending_retreat: bool = False
 
     def validate(self) -> None:
         if self.state not in STATES:
@@ -57,7 +60,10 @@ class StateStore:
             return None
         with self.path.open(encoding="utf-8") as f:
             raw = json.load(f)
-        st = FsmState(**raw)
+        # 前向兼容(审计 L-07):忽略未知键(新版本写入的键在回滚后不该崩老引擎),
+        # 缺失键走 dataclass 默认。
+        known = {f.name for f in fields(FsmState)}
+        st = FsmState(**{k: v for k, v in raw.items() if k in known})
         st.validate()
         return st
 
