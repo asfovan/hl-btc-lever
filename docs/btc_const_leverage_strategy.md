@@ -366,8 +366,9 @@ V-B `0.2222×`、V-C `0.2179×`、纯 2x 死扛 `0.0791×` —— **两个 V-D �
 
 > **新台账重跑**:`docs/backtest-result/2026-08-18_btc_lever_intrabar_naked_stop_ab.md`;
 > 脚本 `binance-backtest/scripts/btc_lever_intrabar_regime_recheck.py`。
-> 旧证据(旧九窗,保留为历史):`binance-backtest/docs/backtest-result/2026-06-25_hl-lever_intrabar-naked-stop_ab.md`、
-> `2026-06-25_intrabar-naked-stop_LOCK_sweep.md`。实现方案见 `docs/hl-btc-lever-dev-plan.md`(resting-stop 章)。
+> 旧证据(旧九窗,保留为历史):`binance-backtest/docs/backtest-result/2026-06-25_hl-lever_intrabar-naked-stop_ab.md`
+> (脚本 `scripts/lev_intrabar_stop_ab.py`)、`2026-06-25_intrabar-naked-stop_LOCK_sweep.md`
+> (脚本 `scripts/intrabar_naked_stop_lock_sweep.py`)。实现方案见 `docs/hl-btc-lever-dev-plan.md`(resting-stop 章)。
 >
 > ⚠️ 旧「躲熊」指标 `ex-W6 连乘` 绑定已废除的 `W6_BEAR`(`2025-10-01→2026-06-08`)。
 > 新台账把熊拆成 `BEAR1~BEAR5`(跌/反弹交替),**本次采用 A 口径:躲熊 = 排除全部 `BEAR1~BEAR5`**
