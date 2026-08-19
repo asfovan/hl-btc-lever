@@ -1,6 +1,6 @@
 # 杠杆腿 naked_stop 盘中触发 A/B —— 新台账重跑（A 口径躲熊）
 
-生成：`2026-08-19T07:36:23+00:00`
+生成：`2026-08-19T08:13:11+00:00`
 脚本：`/home/asfos/projects/binance-backtest/scripts/btc_lever_intrabar_regime_recheck.py`
 报告：`/home/asfos/projects/hl-btc-lever/docs/backtest-result/2026-08-18_btc_lever_intrabar_naked_stop_ab.md`
 数据源：Binance USD-M BTCUSDT 5m + fundingRate（`backtest/data/_ext` 补 2021-10→2024-02 + 生产缓存）
@@ -38,13 +38,7 @@ A = 收盘判定·次根开盘成交；B = bar low 触及触发价即当根成�
 
 换手代价（去杠杆次数 A / B）：`BULL_CYCLE` 129/128、`BEAR_CYCLE` 40/44、`FULL` 169/172、`BULL2_TO_BULL5` 89/89。
 
-## 3. 近期尾窗观察（非 gate）
-
-| 窗口 | UTC 左闭右开 | A 期末NAV | A 回撤 | B 期末NAV | B 回撤 |
-| --- | --- | ---: | ---: | ---: | ---: |
-| RECENT_TAIL | 2026-06-08 → 2026-07-17T06:45:00 | 0.9292 | -22.8% | 0.8694 | -27.8% |
-
-## 4. 2022 深熊附加压力
+## 3. 深熊附加压力窗（DEEP_BEAR）
 
 不计入四窗通过数、参数排名。这是「跌到底不反弹」的已知最不利路径。
 
@@ -52,7 +46,7 @@ A = 收盘判定·次根开盘成交；B = bar low 触及触发价即当根成�
 | --- | ---: | ---: | ---: | ---: | ---: |
 | DEEP_BEAR | 0.0684 | -93.9% | 0.0525 | -95.3% | 43 |
 
-## 5. 定档 sweep：naked_stop 阈值（B 执行，躲熊口径）
+## 4. 定档 sweep：naked_stop 阈值（B 执行，躲熊口径）
 
 tp/sl 不动，只扫 `naked_stop`，读 `BULL_CYCLE` 的期末 NAV。对应旧档同名 sweep（原读 ex-W6 连乘）。
 
@@ -66,7 +60,7 @@ tp/sl 不动，只扫 `naked_stop`，读 `BULL_CYCLE` 的期末 NAV。对应旧�
 
 **峰仍在 `5%`，即现行生产值** —— 阈值维持不动的结论在新台账下保持。
 
-## 6. 模型边界
+## 5. 模型边界
 
 - B 的成交假设是「触及触发价即成交」，未还原 HL 条件单的真实撮合、滑点分布与队列；急跌里实际成交可能劣于触发价，报告已按 `slip + extra_stop_slip` 计一层不利滑点但不是盘口回放。
 - 「躲熊」是**反事实**：它假设人在整个熊周期关停本腿。人工响应延迟与误判成本未计入，**不能把躲熊口径的数字当作可实现收益**。
