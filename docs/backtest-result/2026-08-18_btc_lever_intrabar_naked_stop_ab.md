@@ -1,6 +1,6 @@
 # 杠杆腿 naked_stop 盘中触发 A/B —— 新台账重跑（A 口径躲熊）
 
-生成：`2026-08-19T03:58:43+00:00`
+生成：`2026-08-19T07:36:23+00:00`
 脚本：`/home/asfos/projects/binance-backtest/scripts/btc_lever_intrabar_regime_recheck.py`
 报告：`/home/asfos/projects/hl-btc-lever/docs/backtest-result/2026-08-18_btc_lever_intrabar_naked_stop_ab.md`
 数据源：Binance USD-M BTCUSDT 5m + fundingRate（`backtest/data/_ext` 补 2021-10→2024-02 + 生产缓存）
@@ -50,7 +50,7 @@ A = 收盘判定·次根开盘成交；B = bar low 触及触发价即当根成�
 
 | 窗口 | A 期末NAV | A 回撤 | B 期末NAV | B 回撤 | B 盘中触发次数 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| BEAR_2022 | 0.1402 | -89.0% | 0.0951 | -91.2% | 36 |
+| DEEP_BEAR | 0.0684 | -93.9% | 0.0525 | -95.3% | 43 |
 
 ## 5. 定档 sweep：naked_stop 阈值（B 执行，躲熊口径）
 
