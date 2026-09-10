@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 from typing import Optional
+import math
 
 # 状态
 LEVERED = "LEVERED"
@@ -33,7 +34,7 @@ TO_LEVER = "TO_LEVER"
 
 
 def _positive(x: Optional[float]) -> bool:
-    return x is not None and isinstance(x, (int, float)) and x == x and x > 0.0  # x==x 排除 NaN
+    return x is not None and isinstance(x, (int, float)) and math.isfinite(x) and x > 0.0
 
 
 def decide(

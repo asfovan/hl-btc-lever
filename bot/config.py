@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import math
 from typing import Any, Dict
 
 import yaml
@@ -38,8 +39,12 @@ _NUMERIC_KEYS = (
 
 def validate_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     """配置校验:数值键严格可解析;mainnet 时锁定参数逐项硬断言。"""
+    if not isinstance(cfg, dict):
+        raise ValueError('config must be a mapping')
     strategy = cfg.get("strategy", {}) or {}
     execution = cfg.get("execution", {}) or {}
+    if not isinstance(strategy, dict) or not isinstance(execution, dict):
+        raise ValueError('strategy/execution must be mappings')
     target = str(execution.get("execution_target", "none")).lower()
     if target not in ("none", "mainnet"):
         raise ValueError(f"invalid execution.execution_target={target!r}")
@@ -48,11 +53,13 @@ def validate_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
         if key not in strategy:
             continue
         try:
-            float(strategy[key])
+            value = float(strategy[key])
         except (TypeError, ValueError):
             raise ValueError(
                 f"strategy.{key}={strategy[key]!r} is not numeric (config corrupted; fail-closed)"
             ) from None
+        if isinstance(strategy[key], bool) or not math.isfinite(value):
+            raise ValueError(f'strategy.{key} must be finite numeric')
 
     if target == "mainnet":
         for key, expected in PRODUCTION_LOCKED.items():
@@ -66,6 +73,23 @@ def validate_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
                     f"strategy.{key} is production-locked to {expected!r}, got {actual!r}; "
                     f"改参须回 binance-backtest 走回测三段"
                 )
+    integers = {'rebalance_seconds', 'ema_period', 'klines_base_limit', 'klines_ema_limit'}
+    fractions = {'tp', 'sl', 'naked_stop', 'mmr', 'liq_warn_distance_pct'}
+    nonnegative = {'rebalance_band', 'rebalance_min_change_usd', 'dust_notional_usd'}
+    for key in _NUMERIC_KEYS:
+        if key not in strategy:
+            continue
+        value = float(strategy[key])
+        if key in integers and (not value.is_integer() or value <= 0):
+            raise ValueError(f'strategy.{key} must be a positive integer')
+        if key in fractions and not 0 < value < 1:
+            raise ValueError(f'strategy.{key} must be between 0 and 1')
+        if key in nonnegative and value < 0:
+            raise ValueError(f'strategy.{key} must be nonnegative')
+        if key == 'leverage' and value <= 0:
+            raise ValueError('strategy.leverage must be positive')
+    if strategy.get('cold_start', 'ema_conditional') not in ('ema_conditional', 'always_levered', 'flat', 'none'):
+        raise ValueError('invalid strategy.cold_start')
     return cfg
 
 

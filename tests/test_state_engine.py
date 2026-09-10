@@ -1,445 +1,266 @@
+"""Engine regressions through stateful order/fill/position transport doubles."""
 import json
-from types import SimpleNamespace
+import pytest
 
 import bot.state_engine as se
-
-
-DAY_MS = 24 * 60 * 60 * 1000
-M15_MS = 15 * 60 * 1000
-
-
-def _row(open_ms, close):
-    return [open_ms, close, close, close, close, 0]
-
-
-def _base_rows():
-    start = 25 * DAY_MS
-    return [
-        _row(start, 100.0),
-        _row(start + M15_MS, 101.0),
-        _row(start + 2 * M15_MS, 102.0),  # forming,引擎会剔除
-    ]
-
-
-def _daily_rows(days=26):
-    rows = [_row(i * DAY_MS, 100.0) for i in range(days)]
-    rows.append(_row(days * DAY_MS, 999.0))  # forming,EMA 应剔除
-    return rows
-
-
-def _write_config(tmp_path, *, execution_target="mainnet", cold_start="always_levered"):
-    store_path = tmp_path / "fsm_state.json"
-    cfg_path = tmp_path / "config.yaml"
-    cfg_path.write_text(
-        f"""
-strategy:
-  leverage: 2.0
-  tp: 0.04
-  sl: 0.03
-  naked_stop: 0.05
-  rebalance_seconds: 3600
-  rebalance_band: 0.0
-  rebalance_min_change_usd: 0.0
-  ema_interval: "1d"
-  ema_period: 21
-  base_interval: "15m"
-  mmr: 0.0125
-  liq_warn_distance_pct: 0.15
-  klines_base_limit: 100
-  klines_ema_limit: 60
-  dust_notional_usd: 1.0
-  cold_start: {cold_start}
-execution:
-  execution_target: {execution_target}
-  mainnet_env: unused.env
-  state_store: "{store_path}"
-hyperliquid:
-  base_url: "https://api.hyperliquid.xyz"
-  timeout_seconds: 1
-  use_proxy: false
-scan:
-  kline_cache:
-    dir: "{tmp_path / 'cache'}"
-""",
-        encoding="utf-8",
-    )
-    return cfg_path, store_path
-
-
-def _patch_engine(monkeypatch, *, positions, equity=100.0, daily_rows=None,
-                  open_triggers=None, fills=None):
-    class FakeInfo:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def klines_cached(self, symbol, interval, limit, cache_dir):
-            if interval == "15m":
-                return _base_rows()
-            if interval == "1d":
-                return daily_rows if daily_rows is not None else _daily_rows()
-            raise AssertionError(f"unexpected interval {interval!r}")
-
-        def all_mids(self):
-            return {"BTC": "101"}
-
-        def meta(self):
-            return {"universe": [{"name": "BTC", "szDecimals": 5, "maxLeverage": 50}]}
-
-    class FakeAccount:
-        def __init__(self, info, account_address):
-            pass
-
-        def user_state(self):
-            return {}
-
-        def positions(self, state):
-            return positions
-
-        def equity_nav(self, state):
-            return equity
-
-        def open_sl_triggers(self, symbol):
-            return list(open_triggers or [])
-
-        def user_fills_by_time(self, start_ms, end_ms=None):
-            return list(fills or [])
-
-    monkeypatch.setattr(se, "HyperliquidInfoClient", FakeInfo)
-    monkeypatch.setattr(se, "HyperliquidAccountClient", FakeAccount)
-    monkeypatch.setattr(
-        se,
-        "load_mainnet_credentials",
-        lambda path: SimpleNamespace(secret_key="0x" + "1" * 64, account_address="0x" + "2" * 40),
-    )
-
-
-def _patch_exchange(monkeypatch):
-    rec = SimpleNamespace(placed=[], cancelled=[])
-
-    class FakeExchange:
-        def __init__(self, creds, base_url, *args, **kwargs):
-            pass
-
-        def place_trigger(self, symbol, is_buy, sz, trigger_px, tpsl, reduce_only=True):
-            rec.placed.append({
-                "symbol": symbol,
-                "is_buy": is_buy,
-                "sz": sz,
-                "trigger_px": trigger_px,
-                "tpsl": tpsl,
-                "reduce_only": reduce_only,
-            })
-            return {"orderId": 9001, "resting": True}
-
-        def cancel(self, symbol, oid):
-            rec.cancelled.append(int(oid))
-            return {}
-
-    import exchange.hl_exchange as hx
-    monkeypatch.setattr(hx, "HyperliquidExchangeClient", FakeExchange)
-    return rec
-
-
-def test_report_only_does_not_persist_cold_start_state(tmp_path, monkeypatch):
-    cfg_path, store_path = _write_config(tmp_path, execution_target="mainnet", cold_start="always_levered")
-    _patch_engine(monkeypatch, positions=[])
-
-    out = se.run_once(str(cfg_path), execute=False)
-
-    assert "将执行 TO_LEVER" in out
-    assert not store_path.exists()
-
-
-def test_missing_ema_does_not_advance_rebalance_key(tmp_path, monkeypatch):
-    cfg_path, store_path = _write_config(tmp_path, execution_target="mainnet")
-    initial = {
-        "state": "LEVERED",
-        "lev_entry": 100.0,
-        "flat_entry": None,
-        "flat_low": None,
-        "last_reb_key": 0,
-        "updated_ms": None,
-    }
-    store_path.write_text(json.dumps(initial, ensure_ascii=False), encoding="utf-8")
-    _patch_engine(
-        monkeypatch,
-        positions=[{
-            "symbol": "BTC",
-            "direction": "LONG",
-            "notional_usdt": 200.0,
-            "liquidation_price": 50.0,
-            "entry_price": 100.0,
-        }],
-        daily_rows=_daily_rows(days=5),
-    )
-
-    out = se.run_once(str(cfg_path), execute=True)
-
-    assert "未预热或缺失" in out
-    assert json.loads(store_path.read_text(encoding="utf-8")) == initial
-
-
-def test_missing_ema_still_maintains_sl_trigger(tmp_path, monkeypatch):
-    cfg_path, store_path = _write_config(tmp_path, execution_target="mainnet")
-    initial = {
-        "state": "LEVERED",
-        "lev_entry": 100.0,
-        "flat_entry": None,
-        "flat_low": None,
-        "last_reb_key": 0,
-        "updated_ms": None,
-    }
-    store_path.write_text(json.dumps(initial, ensure_ascii=False), encoding="utf-8")
-    rec = _patch_exchange(monkeypatch)
-    _patch_engine(
-        monkeypatch,
-        positions=[{
-            "symbol": "BTC",
-            "direction": "LONG",
-            "notional_usdt": 200.0,
-            "quantity": 2.0,
-            "liquidation_price": 50.0,
-            "entry_price": 100.0,
-        }],
-        daily_rows=_daily_rows(days=5),
-        open_triggers=[],
-    )
-
-    out = se.run_once(str(cfg_path), execute=True)
-    saved = json.loads(store_path.read_text(encoding="utf-8"))
-
-    assert "未预热或缺失" in out
-    assert len(rec.placed) == 1
-    assert rec.placed[0]["trigger_px"] == 95.0
-    assert rec.placed[0]["tpsl"] == "sl"
-    assert saved["last_reb_key"] == 0
-    assert saved["sl_oid"] == 9001
-    assert saved["sl_trigger"] == 95.0
-
-
-def test_sl_trigger_fill_price_becomes_flat_entry(tmp_path, monkeypatch):
-    cfg_path, store_path = _write_config(tmp_path, execution_target="mainnet")
-    initial = {
-        "state": "LEVERED",
-        "lev_entry": 100.0,
-        "flat_entry": None,
-        "flat_low": None,
-        "last_reb_key": 0,
-        "updated_ms": 123_000,
-        "sl_oid": 555,
-        "sl_trigger": 95.0,
-        "sl_size": 2.0,
-    }
-    store_path.write_text(json.dumps(initial, ensure_ascii=False), encoding="utf-8")
-    _patch_engine(
-        monkeypatch,
-        positions=[],
-        open_triggers=[],
-        fills=[
-            {"coin": "BTC", "oid": 555, "px": "99.0", "sz": "1.2", "side": "A"},
-            {"coin": "BTC", "oid": 555, "px": "98.5", "sz": "0.8", "side": "A"},
-        ],
-    )
-
-    out = se.run_once(str(cfg_path), execute=True)
-    saved = json.loads(store_path.read_text(encoding="utf-8"))
-
-    assert "SL挂单" not in out  # FLAT 卡片不再展示 LEVERED 的 SL 状态
-    assert abs(saved["flat_entry"] - 98.8) < 1e-9
-    assert abs(saved["flat_low"] - 98.8) < 1e-9
-    assert saved["sl_oid"] is None
-    assert saved["sl_trigger"] is None
-    assert saved["sl_size"] is None
-
-
-def test_report_only_levered_shows_sl_intent_no_place_no_persist(tmp_path, monkeypatch):
-    cfg_path, store_path = _write_config(tmp_path, execution_target="mainnet")
-    initial = {"state": "LEVERED", "lev_entry": 100.0, "flat_entry": None, "flat_low": None,
-               "last_reb_key": 0, "updated_ms": None}
-    store_path.write_text(json.dumps(initial, ensure_ascii=False), encoding="utf-8")
-    _patch_engine(
-        monkeypatch,
-        positions=[{"symbol": "BTC", "direction": "LONG", "notional_usdt": 200.0,
-                    "quantity": 2.0, "liquidation_price": 50.0, "entry_price": 100.0}],
-    )
-
-    out = se.run_once(str(cfg_path), execute=False)  # report_only
-
-    assert "将挂 reduce-only SL @95" in out          # 续跌 5% → 100×0.95
-    assert "report_only 将挂" in out                  # 卡片 SL 状态行
-    # report_only 不持久化(store 不变)
-    assert json.loads(store_path.read_text(encoding="utf-8")) == initial
-
-
-def test_short_position_fail_closed_and_does_not_persist_state(tmp_path, monkeypatch):
-    cfg_path, store_path = _write_config(tmp_path, execution_target="mainnet")
-    _patch_engine(
-        monkeypatch,
-        positions=[{
-            "symbol": "BTC",
-            "direction": "SHORT",
-            "notional_usdt": 200.0,
-            "liquidation_price": 150.0,
-            "entry_price": 100.0,
-        }],
-    )
-
-    out = se.run_once(str(cfg_path), execute=True)
-
-    assert "非多头持仓" in out
-    assert "fail-closed" in out
-    assert "TO_LEVER" not in out
-    assert not store_path.exists()
-
-
-# ======================================================================
-# 审计修复(2026-08-18):L-01 撤退成交校验 / L-06 权益显式闸
-# ======================================================================
-
-def _patch_engine_custom(monkeypatch, *, positions, equity=200.0, base_closes=(101.0, 99.0),
-                         close_behavior="partial"):
-    """可注入 base 收盘价与 market_close 行为的假件(L-01 场景)。
-
-    close_behavior: "partial"=平后仍留残仓 / "full"=平净 / "raise"=零成交抛错。
-    返回 rec(记录 market 单与 SL 单)。
-    """
-    from exchange.hl_exchange import HlOrderError
-
-    pos_box = {"rows": [dict(r) for r in positions]}
-    rec = SimpleNamespace(market_calls=[], placed=[], cancelled=[])
-
-    start = 25 * DAY_MS
-    prev_c, cur_c = base_closes
-    base_rows = [_row(start, prev_c), _row(start + M15_MS, cur_c),
-                 _row(start + 2 * M15_MS, cur_c)]  # 末根 forming 被剔
-
-    class FakeInfo:
-        def __init__(self, *a, **k):
-            pass
-
-        def klines_cached(self, symbol, interval, limit, cache_dir):
-            return base_rows if interval == "15m" else _daily_rows()
-
-        def all_mids(self):
-            return {"BTC": str(cur_c)}
-
-        def meta(self):
-            return {"universe": [{"name": "BTC", "szDecimals": 5, "maxLeverage": 50}]}
-
-    class FakeAccount:
-        def __init__(self, info, account_address):
-            pass
-
-        def user_state(self):
-            return {}
-
-        def positions(self, state):
-            return [dict(r) for r in pos_box["rows"]]
-
-        def equity_nav(self, state):
-            return equity
-
-        def open_sl_triggers(self, symbol):
-            return []
-
-        def user_fills_by_time(self, start_ms, end_ms=None):
-            return []
-
-    class FakeExchange:
-        def __init__(self, creds, base_url, *a, **k):
-            pass
-
-        def market_close(self, symbol, sz=None, slippage=0.01):
-            rec.market_calls.append(("close", sz))
-            if close_behavior == "raise":
-                raise HlOrderError("market_close did not fill: {...}")
-            if close_behavior == "partial":
-                pos_box["rows"] = [dict(r, notional_usdt=50.0, quantity=0.5)
-                                   for r in pos_box["rows"]]
-                return {"orderId": 1, "executedQty": 1.5, "avgPrice": cur_c, "resting": False}
-            pos_box["rows"] = []
-            return {"orderId": 1, "executedQty": 2.0, "avgPrice": cur_c, "resting": False}
-
-        def market_open(self, symbol, is_buy, sz, slippage=0.01):
-            rec.market_calls.append(("open", sz))
-            return {"orderId": 2, "executedQty": sz, "avgPrice": cur_c, "resting": False}
-
-        def update_leverage(self, symbol, leverage, is_cross=True):
-            return {"status": "ok"}
-
-        def place_trigger(self, symbol, is_buy, sz, trigger_px, tpsl, reduce_only=True):
-            rec.placed.append(trigger_px)
-            return {"orderId": 9001, "resting": True}
-
-        def cancel(self, symbol, oid):
-            rec.cancelled.append(int(oid))
-            return {}
-
-    monkeypatch.setattr(se, "HyperliquidInfoClient", FakeInfo)
-    monkeypatch.setattr(se, "HyperliquidAccountClient", FakeAccount)
-    monkeypatch.setattr(
-        se, "load_mainnet_credentials",
-        lambda path: SimpleNamespace(secret_key="0x" + "1" * 64, account_address="0x" + "2" * 40),
-    )
-    import exchange.hl_exchange as hx
-    monkeypatch.setattr(hx, "HyperliquidExchangeClient", FakeExchange)
-    return rec
-
-
-_LONG_POS = [{
-    "symbol": "BTC", "direction": "LONG", "quantity": 2.0, "entry_price": 100.0,
-    "unrealized_pnl": 0.0, "leverage": 2, "liquidation_price": 51.0,
-    "notional_usdt": 200.0, "margin_type": "cross",
-}]
-
-
-def test_to_flat_partial_fill_keeps_pending_retreat(tmp_path, monkeypatch):
-    """L-01:全平只部分成交 → 不置 FLAT 锚、pending_retreat 持久化。"""
-    cfg, store_path = _write_config(tmp_path)
-    _patch_engine_custom(monkeypatch, positions=_LONG_POS, close_behavior="partial")
-    out = se.run_once(str(cfg), execute=True)
-    assert "撤退未完成" in out or "部分成交" in out
-    saved = json.loads(store_path.read_text(encoding="utf-8"))
-    assert saved["pending_retreat"] is True
-    assert saved["state"] == "LEVERED"          # 不得谎报 FLAT
-    assert saved.get("flat_entry") is None      # 不得用 close 冒充清仓价
-
-
-def test_pending_retreat_retries_without_fresh_signal(tmp_path, monkeypatch):
-    """L-01:下一 tick 无 cross 边沿,仍靠 pending_retreat 补撤退并在平净后清零。"""
-    cfg, store_path = _write_config(tmp_path)
-    store_path.write_text(json.dumps({
-        "state": "LEVERED", "lev_entry": 100.0, "pending_retreat": True,
-    }), encoding="utf-8")
-    rec = _patch_engine_custom(monkeypatch, positions=_LONG_POS,
-                               base_closes=(101.0, 100.5),  # 无 cross、无 stop_dn
-                               close_behavior="full")
-    out = se.run_once(str(cfg), execute=True)
-    assert "补撤退" in out
-    assert ("close", None) in rec.market_calls
-    saved = json.loads(store_path.read_text(encoding="utf-8"))
-    assert saved["pending_retreat"] is False
-    assert saved["state"] == "FLAT"
-    assert saved["flat_entry"] == 100.5
-
-
-def test_to_flat_zero_fill_raises_but_persists_intent(tmp_path, monkeypatch):
-    """L-01:market_close 零成交抛错 → tick 失败,但撤退意图先落盘(边沿不被吞)。"""
-    import pytest
-    from exchange.hl_exchange import HlOrderError
-
-    cfg, store_path = _write_config(tmp_path)
-    _patch_engine_custom(monkeypatch, positions=_LONG_POS, close_behavior="raise")
-    with pytest.raises(HlOrderError):
-        se.run_once(str(cfg), execute=True)
-    saved = json.loads(store_path.read_text(encoding="utf-8"))
-    assert saved["pending_retreat"] is True
-
-
-def test_equity_nonpositive_blocks_execution_explicitly(tmp_path, monkeypatch):
-    """L-06:权益 ≤0 由调用点显式分支拦截(不再靠告警字符串匹配),不发任何市价单。"""
-    cfg, _sp = _write_config(tmp_path)
-    rec = _patch_engine_custom(monkeypatch, positions=_LONG_POS, equity=-5.0)
-    out = se.run_once(str(cfg), execute=True)
-    assert "权益读数" in out and "fail-closed" in out
-    assert rec.market_calls == []
+from bot.state_store import FsmState
+from tests.engine_harness import Harness, DAY, BAR
+
+
+@pytest.fixture
+def h(tmp_path, monkeypatch):
+    return Harness(tmp_path, monkeypatch)
+
+
+def test_report_only_does_not_persist_cold_start_state(h):
+    assert '将执行 TO_LEVER' in h.run(execute=False)
+    assert not h.path.exists()
+    assert h.calls == []
+
+
+def test_cold_entry_confirms_fill_protection_and_post_trade_nav(h):
+    out = h.run()
+    fs = h.store.load()
+    assert fs.state == 'LEVERED' and fs.pending_order is None
+    assert fs.lev_entry == h.price and fs.sl_oid
+    assert 'LEVERED' in out
+    nav = json.loads((h.path.parent / 'nav.jsonl').read_text())
+    assert nav['state'] == 'LEVERED' and nav['notional'] == pytest.approx(h.qty * h.price)
+    assert nav['nav'] == h.equity == 99.9
+
+
+def test_missing_candles_still_maintains_sl_and_fails_tick(h):
+    h.seed()
+    h.data_error = True
+    with pytest.raises(se.TickError, match='candles unavailable'):
+        h.run()
+    assert h.store.load().sl_oid
+    assert h.market_calls() == []
+
+
+def test_legacy_state_without_cursor_protects_but_does_not_trade(h):
+    h.seed(last_bar_ms=None, last_reb_key=0)
+    with pytest.raises(se.TickError, match='resync'):
+        h.run()
+    assert h.store.load().sl_oid and h.store.load().last_bar_ms is None
+    assert not h.market_calls()
+
+
+def test_short_position_fail_closed_and_does_not_persist_state(h):
+    h.qty = -.002
+    with pytest.raises(RuntimeError, match='非多头'):
+        h.run()
+    assert not h.path.exists() and not h.calls
+
+
+def test_to_flat_partial_fill_keeps_pending_retreat(h):
+    h.seed()
+    h.prev, h.close, h.price = 101000., 99000., 99000.
+    h.fill_fraction = .5
+    out = h.run()
+    assert '撤退未完成' in out
+    fs = h.store.load()
+    assert fs.pending_retreat and fs.state == 'LEVERED'
+    assert fs.flat_entry is None and fs.sl_size == .001
+
+
+def test_pending_retreat_retries_without_fresh_signal(h):
+    h.seed(pending_retreat=True)
+    out = h.run()
+    assert '补撤退' in out
+    fs = h.store.load()
+    assert fs.state == 'FLAT' and fs.pending_retreat is False
+    assert fs.flat_entry == h.price and fs.sl_oid is None
+    assert [c[0] for c in h.market_calls()] == ['sell']
+
+
+def test_to_flat_order_timeout_preserves_intent_before_io(h):
+    h.seed()
+    h.prev, h.close = 101000., 99000.
+    h.fail = 'before_market'
+    with pytest.raises(se.TickError):
+        h.run()
+    fs = h.store.load()
+    assert fs.pending_retreat and fs.pending_order['action'] == 'TO_FLAT'
+    assert fs.sl_oid is not None
+
+
+def test_process_crash_has_already_durable_retreat_intent(h):
+    h.seed()
+    h.prev, h.close = 101000., 99000.
+    h.fail = 'crash'
+    with pytest.raises(KeyboardInterrupt):
+        h.run()
+    assert h.store.load().pending_retreat
+    assert h.store.load().pending_order['cloid'] == h.market_calls()[0][2]
+
+
+def test_unknown_entry_result_protects_actual_position_and_recovers_original_order(h):
+    h.fail = 'after_market'
+    with pytest.raises(se.TickError):
+        h.run()
+    before = h.store.load()
+    assert before.pending_order and before.sl_oid
+    assert len(h.market_calls()) == 1
+    h.fail = None
+    h.run()
+    assert len(h.market_calls()) == 1
+    assert h.store.load().state == 'LEVERED'
+    assert h.store.load().pending_order is None
+
+
+def test_prepared_unsent_intent_keeps_same_id_after_lookup_failure(h):
+    h.status_error = TimeoutError('lookup before send')
+    with pytest.raises(se.TickError):
+        h.run()
+    original = h.store.load().pending_order
+    assert h.market_calls() == [] and original['submitted'] is False
+    h.status_error = None
+    h.run()
+    assert h.market_calls() == [('buy', original['qty'], original['cloid'])]
+
+
+@pytest.mark.parametrize('failure', [TimeoutError('lookup timeout'), ValueError('invalid lookup')])
+def test_unknown_lookup_never_posts(h, failure):
+    h.status_error = failure
+    with pytest.raises(se.TickError):
+        h.run()
+    assert h.store.load().pending_order
+    assert not h.market_calls()
+
+
+def test_post_entry_position_timeout_does_not_cancel_old_protection_or_write_old_snapshot(h):
+    h.add_stop(555, 95950., .00198)
+    h.fail = 'post_read'
+    with pytest.raises(se.TickError, match='动作后账户真值未知'):
+        h.run()
+    assert not any(c[0] == 'cancel' for c in h.calls)
+    assert h.store.load().pending_order['ack'] is not None
+    assert not (h.path.parent / 'nav.jsonl').exists()
+
+
+def test_late_sl_fill_does_not_use_prefill_close_for_reentry(h):
+    h.seed(sl_oid=555, sl_size=.002, sl_trigger=95000.)
+    h.sl_fill(.002, 95000.)
+    h.run()
+    assert not h.market_calls()
+    fs = h.store.load()
+    assert fs.state == 'FLAT' and fs.flat_entry == 95000.
+    assert fs.flat_low == 95000.
+    assert fs.effective_ms == h.now
+    h.run()  # Same closed candle cannot be evaluated a second time.
+    assert not h.market_calls()
+
+
+def test_partial_exchange_stop_exits_residual_never_rebalances_up(h):
+    h.seed(last_reb_key=0, sl_oid=555, sl_size=.002, sl_trigger=95000.)
+    h.sl_fill(.001, 95000.)
+    h.run()
+    assert [c[0] for c in h.market_calls()] == ['sell']
+    assert h.store.load().state == 'FLAT'
+    assert h.store.load().flat_entry == 98000.
+
+
+def test_delayed_exit_fill_keeps_source_and_does_not_invent_proxy_anchor(h):
+    h.seed(sl_oid=555, sl_size=.002, sl_trigger=95000.)
+    h.sl_fill(.002, 95000.)
+    h.fill_error = True
+    with pytest.raises(se.TickError):
+        h.run()
+    fs = h.store.load()
+    assert fs.state == 'LEVERED' and fs.flat_entry is None
+    assert fs.exit_source_oid == 555
+    h.fill_error = False
+    h.run()
+    assert h.store.load().flat_entry == 95000.
+    assert not h.market_calls()
+
+
+def test_partial_stop_attribution_error_still_protects_real_residual(h):
+    h.seed(sl_oid=555, sl_size=.002, sl_trigger=95000.)
+    h.sl_fill(.001)
+    h.fill_error = True
+    with pytest.raises(se.TickError):
+        h.run()
+    fs = h.store.load()
+    assert fs.exit_source_oid == 555 and fs.sl_size == .001
+    assert fs.sl_oid != 555 and not h.market_calls()
+    h.fill_error = False
+    h.run()
+    assert [c[0] for c in h.market_calls()] == ['sell']
+
+
+def test_gap_cannot_skip_crossdown_and_rebalance_buy(h):
+    h.seed(last_reb_key=0, last_bar_ms=h.now // BAR * BAR - 4 * BAR)
+    h.prev, h.close, h.price = 99000., 98000., 98000.
+    with pytest.raises(se.TickError, match='GAP'):
+        h.run()
+    assert not h.market_calls()
+    assert h.store.load().sl_oid
+
+
+def test_duplicate_candle_does_not_rebalance_or_flip(h):
+    h.seed(last_reb_key=0, last_bar_ms=h.now // BAR * BAR - BAR)
+    h.run()
+    assert not h.market_calls()
+
+
+def test_missing_mid_freezes_new_orders_but_preserves_protection(h):
+    h.seed(last_reb_key=0)
+    h.mid_missing = True
+    with pytest.raises(se.TickError, match='实时价格'):
+        h.run()
+    assert not h.market_calls() and h.store.load().sl_oid
+
+
+def test_equity_nonpositive_blocks_increased_exposure(h):
+    h.seed(last_reb_key=0)
+    h.equity = -5.
+    with pytest.raises(se.TickError, match='权益读数'):
+        h.run()
+    assert not h.market_calls()
+
+
+def test_unprotected_existing_position_cannot_increase(h):
+    h.seed(last_reb_key=0, qty=.001)
+    h.fail = 'stop'
+    with pytest.raises(se.TickError, match='保护'):
+        h.run()
+    assert not h.market_calls()
+
+
+def test_sl_failure_cli_returns_nonzero(h):
+    h.seed()
+    h.fail = 'stop'
+    assert se.main(['--config', str(h.config_path), '--execute']) == 2
+
+
+def test_report_only_levered_shows_intent_without_persisting(h):
+    h.seed()
+    before = h.path.read_bytes()
+    out = h.run(execute=False)
+    assert '将挂 reduce-only SL' in out
+    assert h.path.read_bytes() == before and h.calls == []
+
+
+def test_orphan_entry_blocks_new_entry(h):
+    h.orders.append(dict(coin='BTC', oid=42, orderType='Limit', reduceOnly=False, side='B', sz='.001'))
+    with pytest.raises(se.TickError, match='孤儿'):
+        h.run()
+    assert not h.market_calls()
+
+
+def test_fresh_hold_at_hour_boundary_rebalances_once(h):
+    h.seed(qty=.001, last_reb_key=0)
+    h.run()
+    assert [c[0] for c in h.market_calls()] == ['buy']
+    first = len(h.market_calls())
+    h.run()
+    assert len(h.market_calls()) == first
+
+
+def test_cold_start_below_ema_waits_flat(h):
+    h.prev, h.close, h.price = 99000., 98000., 98000.
+    h.run()
+    assert h.store.load().state == 'FLAT'
+    assert not h.market_calls()

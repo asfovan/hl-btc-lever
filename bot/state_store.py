@@ -11,9 +11,12 @@
 from __future__ import annotations
 
 import json
+import math
+import fcntl
+from contextlib import contextmanager
 import os
 import tempfile
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, field
 from pathlib import Path
 from typing import Optional
 
@@ -44,10 +47,51 @@ class FsmState:
     # 撤退意图锚(审计 L-01):TO_FLAT 决策已发出但真仓尚未归零(零成交/部分成交/执行中断)。
     # cross_dn 是边沿触发、错过不重发;此标志让引擎在下一 tick 继续补撤退,直到真仓 FLAT 才清零。
     pending_retreat: bool = False
+    last_bar_ms: Optional[int] = None
+    effective_ms: Optional[int] = None
+    pending_order: Optional[dict] = None
+    last_execution: Optional[dict] = None
+    exit_source_oid: Optional[int] = None
+    exit_stop_oids: list = field(default_factory=list)
+    exit_expected_qty: Optional[float] = None
+    exit_fills: dict = field(default_factory=dict)
+    protection_error: Optional[str] = None
 
     def validate(self) -> None:
         if self.state not in STATES:
             raise ValueError(f"bad state in store: {self.state!r}")
+        for key in ('lev_entry', 'flat_entry', 'flat_low', 'ema_i', 'c_i', 'sl_trigger', 'sl_size', 'exit_expected_qty'):
+            value = getattr(self, key)
+            if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
+                                      or not math.isfinite(value) or value <= 0):
+                raise ValueError(f"invalid state field {key}={value!r}")
+        for key in ('last_bar_ms', 'effective_ms', 'updated_ms', 'last_reb_key'):
+            value = getattr(self, key)
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError(f"invalid state timestamp {key}")
+        if type(self.pending_retreat) is not bool or not isinstance(self.exit_fills, dict):
+            raise ValueError('invalid recovery state')
+        if self.pending_order is not None and not isinstance(self.pending_order, dict):
+            raise ValueError('invalid pending order')
+        if self.pending_order is not None:
+            intent = self.pending_order
+            cloid = intent.get('cloid')
+            if not isinstance(cloid, str) or len(cloid) != 34 or not cloid.startswith('0x'):
+                raise ValueError('invalid pending cloid')
+            try:
+                int(cloid[2:], 16)
+            except ValueError:
+                raise ValueError('invalid pending cloid') from None
+            if intent.get('action') not in ('HOLD', 'TO_FLAT', 'TO_LEVER') or intent.get('side') not in ('buy', 'sell'):
+                raise ValueError('invalid pending action/side')
+            for key in ('qty', 'before_qty', 'created_ms', 'reb_key'):
+                value = intent.get(key)
+                if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
+                    raise ValueError(f'invalid pending {key}')
+            if intent['qty'] <= 0:
+                raise ValueError('invalid pending quantity')
+            if 'submitted' in intent and type(intent['submitted']) is not bool:
+                raise ValueError('invalid pending submitted flag')
 
 
 class StateStore:
@@ -74,11 +118,29 @@ class StateStore:
         fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(asdict(st), f, ensure_ascii=False, indent=1)
+                json.dump(asdict(st), f, ensure_ascii=False, indent=1, allow_nan=False)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, self.path)
+            dir_fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
+
+    @contextmanager
+    def lock(self):
+        """All writable engine/resync entry points share this lock, including direct Python runs."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.with_suffix(self.path.suffix + '.lock').open('a') as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 class NavSnapshotStore:

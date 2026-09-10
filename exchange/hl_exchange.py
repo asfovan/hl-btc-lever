@@ -14,6 +14,7 @@ reduce-only 触发单而非交易所托管 OCO。本执行器按蓝本语义逐�
 from __future__ import annotations
 
 from typing import Any, Dict, Optional
+import math
 
 from .credentials import HyperliquidCredentials
 
@@ -43,6 +44,12 @@ def _unwrap_order_response(resp: Any) -> Dict[str, Any]:
         raise HlOrderError(str(st["error"]))
     if "filled" in st:
         f = st["filled"]
+        try:
+            valid = all(math.isfinite(float(f[k])) and float(f[k]) > 0 for k in ('totalSz', 'avgPx'))
+        except (KeyError, TypeError, ValueError):
+            valid = False
+        if not valid or not f.get('oid'):
+            raise HlOrderError(f'invalid authoritative fill: {f!r}')
         return {
             "orderId": f.get("oid"),
             "executedQty": f.get("totalSz"),
@@ -96,27 +103,33 @@ class HyperliquidExchangeClient:
             raise HlOrderError(f"update_leverage failed: {msg}")
         return resp
 
-    def market_open(self, symbol: str, is_buy: bool, sz: float, slippage: float = 0.01) -> Dict[str, Any]:
+    def market_open(self, symbol: str, is_buy: bool, sz: float, slippage: float = 0.01,
+                    *, cloid: Optional[str] = None) -> Dict[str, Any]:
         """市价开仓(SDK 实现为带滑点上限的 IOC 限价)。
 
         注意可部分成交:薄盘口下 executedQty 可能 < sz,调用方一律以 executedQty 为准
         (蓝本本就按实际成交量缩放 SL/TP)。
         """
-        resp = self.exchange.market_open(symbol, is_buy, float(sz), None, float(slippage))
+        from hyperliquid.utils.types import Cloid
+        resp = self.exchange.market_open(symbol, is_buy, float(sz), None, float(slippage),
+                                         cloid=Cloid.from_str(cloid) if cloid else None)
         out = _unwrap_order_response(resp)
         if out["resting"] or out["executedQty"] is None:
             # IOC 不应 resting;防御性处理(意味着完全没成交)。
             raise HlOrderError(f"market_open did not fill: {resp!r}")
         return out
 
-    def market_close(self, symbol: str, sz: Optional[float] = None, slippage: float = 0.01) -> Dict[str, Any]:
+    def market_close(self, symbol: str, sz: Optional[float] = None, slippage: float = 0.01,
+                     *, cloid: Optional[str] = None) -> Dict[str, Any]:
         """市价平仓(sz=None 全平)。
 
         与 market_open 对称的成交防御(审计 L-01):IOC 零成交(resting/无量)一律抛错,
         绝不让调用方把「没平掉」当「已全平」。部分成交返回正常,由调用方按 executedQty
         对账真仓(引擎侧 TO_FLAT 会重读持仓校验残仓)。
         """
-        resp = self.exchange.market_close(symbol, sz, None, float(slippage))
+        from hyperliquid.utils.types import Cloid
+        resp = self.exchange.market_close(symbol, sz, None, float(slippage),
+                                          cloid=Cloid.from_str(cloid) if cloid else None)
         out = _unwrap_order_response(resp)
         if out["resting"] or out["executedQty"] is None:
             raise HlOrderError(f"market_close did not fill: {resp!r}")

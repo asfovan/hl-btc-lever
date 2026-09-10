@@ -3,7 +3,8 @@
 P0 gate-1 核实(`docs/p0-gate-findings.md`):本腿 ~$70k 仓位落 HL BTC Tier1(<$150M,maxLev 40)
 → 真实 mmr=1.25%,2.0x 强平线 ≈ −49.37%(vs 回测 −49.75%,差 0.38pp 可忽略)。强平由杠杆主导。
 
-强平公式(策略档 §1):跌幅 = −(1 − L·mmr)/(L·(1−mmr))。盘中 low 校验,触线=终局。
+强平公式(策略档 §1):跌幅 = −(1 − L·mmr)/(L·(1−mmr))。
+引擎每 tick 检查当前价，并用可得 K 线 low 做事后风险回顾；不是连续监控或自动去杠杆。
 """
 from __future__ import annotations
 

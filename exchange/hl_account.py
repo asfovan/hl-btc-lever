@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
+import math
 
 from .hl_info import HyperliquidInfoClient
 
@@ -19,6 +20,16 @@ def _f(value: Any, default: float = 0.0) -> float:
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+def finite(value: Any, field: str, *, positive: bool = False) -> float:
+    try:
+        result = float(value)
+    except (ValueError, TypeError):
+        raise ValueError(f'missing/invalid account field {field}') from None
+    if isinstance(value, bool) or not math.isfinite(result) or (positive and result <= 0):
+        raise ValueError(f'invalid account field {field}')
+    return result
 
 
 class HyperliquidAccountClient:
@@ -31,7 +42,46 @@ class HyperliquidAccountClient:
     # ------------------------------------------------------------------
 
     def user_state(self) -> Dict[str, Any]:
-        return self.info._post_info({"type": "clearinghouseState", "user": self.address})
+        state = self.info._post_info({"type": "clearinghouseState", "user": self.address})
+        if not isinstance(state, dict) or not isinstance(state.get('assetPositions'), list):
+            raise ValueError('invalid clearinghouseState')
+        return state
+
+    def order_status(self, oid) -> Dict[str, Any]:
+        """HL supports orderStatus for numeric oid AND stable cloid; unknown != missing response."""
+        row = self.info._post_info({'type': 'orderStatus', 'user': self.address, 'oid': oid})
+        if not isinstance(row, dict) or row.get('status') not in ('order', 'unknownOid'):
+            raise RuntimeError('unavailable authoritative order status')
+        if row['status'] == 'order' and not isinstance(row.get('order'), dict):
+            raise RuntimeError('invalid order status body')
+        return row
+
+    def fills_for_order(self, oid, start_ms: int, now_ms: int) -> List[Dict[str, Any]]:
+        """Bounded pagination; never silently accept a truncated fill window."""
+        found = {}
+        cursor = max(0, int(start_ms) - 3_600_000)
+        for _ in range(10):
+            rows = self.user_fills_by_time(cursor, now_ms)
+            if not isinstance(rows, list):
+                raise RuntimeError('invalid fills response')
+            for row in rows:
+                if str(row.get('oid')) != str(oid) or row.get('coin') != 'BTC':
+                    continue
+                px = finite(row.get('px'), 'fill.px', positive=True)
+                sz = finite(row.get('sz'), 'fill.sz', positive=True)
+                ts = int(finite(row.get('time'), 'fill.time', positive=True))
+                if row.get('side') not in ('A', 'B') or ts > now_ms:
+                    raise RuntimeError('invalid fill side/time')
+                # tid is authoritative; a full tuple is a stable fallback for older archives.
+                key = str(row.get('tid') or (oid, ts, px, sz, row.get('hash')))
+                found[key] = {'key': key, 'px': px, 'sz': sz, 'ts': ts, 'side': row['side']}
+            if len(rows) < 2000:
+                return list(found.values())
+            tail = max(int(r['time']) for r in rows)
+            if tail <= cursor:
+                raise RuntimeError('fills pagination stalled/truncated')
+            cursor = tail  # inclusive overlap avoids dropping fills at a millisecond boundary
+        raise RuntimeError('fills archive page limit reached')
 
     def user_fills_by_time(self, start_ms: int, end_ms: Optional[int] = None) -> List[Dict[str, Any]]:
         body: Dict[str, Any] = {"type": "userFillsByTime", "user": self.address, "startTime": int(start_ms)}
@@ -47,15 +97,18 @@ class HyperliquidAccountClient:
 
     def open_orders(self) -> List[Dict[str, Any]]:
         """全部挂单(frontendOpenOrders 含触发单的 orderType/triggerPx/reduceOnly 字段)。"""
-        return self.info._post_info({"type": "frontendOpenOrders", "user": self.address})
+        rows = self.info._post_info({"type": "frontendOpenOrders", "user": self.address})
+        if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
+            raise ValueError('invalid frontendOpenOrders')
+        return rows
 
     def open_sl_triggers(self, symbol: str,
                          orders: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
         """挂在交易所的 reduce-only 卖出止损触发单(盘中实时 naked_stop 的真值源)。
 
         从 frontendOpenOrders 过滤:coin==symbol ∧ 止损触发单 ∧ reduce_only ∧ 卖出(side=="A",平多)。
-        HL 无订单状态查询;触发单成交/撤销后即从 open_orders 消失 → 这正是 fail-closed 友好的对账依据
-        (引擎据此自愈补挂/扫孤儿,不依赖"是否成交"探测)。
+        挂单只说明当前保护；HL orderStatus 与真实 fills 用于成交归因。
+        条件单消失不等于无成交，剩仓减少须先完成退出归因，不能直接再平衡加仓。
 
         HL side 编码:"B"=bid=买、"A"=ask=卖。SL 字段可能表现为 orderType 含 Stop
         或 tpsl=="sl";不能仅凭 isTrigger,否则会把 Take Profit 也当孤儿撤掉。返回归一化行:
@@ -70,17 +123,19 @@ class HyperliquidAccountClient:
             tpsl = str(o.get("tpsl") or o.get("tpslType") or "").lower()
             is_stop = tpsl == "sl" or "stop" in order_type.lower()
             is_trigger = bool(o.get("isTrigger")) or bool(o.get("triggerPx")) or is_stop
-            reduce_only = bool(o.get("reduceOnly"))
+            reduce_only = o.get("reduceOnly") is True
             is_buy = str(o.get("side")) == "B"
-            if not (is_trigger and is_stop and reduce_only and not is_buy):
+            if not (is_trigger and is_stop and reduce_only and o.get('side') == 'A'):
                 continue
             out.append({
                 "oid": o.get("oid"),
-                "trigger_px": _f(o.get("triggerPx")) or _f(o.get("limitPx")),
+                "trigger_px": _f(o.get("triggerPx")),
                 "sz": _f(o.get("sz")),
                 "is_buy": is_buy,
                 "reduce_only": reduce_only,
                 "order_type": order_type,
+                "market": order_type.lower() == 'stop market' or (
+                    o.get('isMarket') is True and tpsl == 'sl'),
                 "tpsl": tpsl or None,
                 "cloid": o.get("cloid"),
             })
@@ -93,10 +148,14 @@ class HyperliquidAccountClient:
         """spot USDC 余额 (total, hold, free)。统一账户下 spot USDC 直接充当永续保证金,
         是真实可用基数(详见 balances() 注释)。hold = 被挂单冻结部分,free = total − hold。"""
         st = spot_state if spot_state is not None else self.spot_state()
+        if not isinstance(st, dict) or not isinstance(st.get('balances'), list):
+            raise ValueError('invalid spot balances')
         for bal in st.get("balances", []) or []:
             if str(bal.get("coin")) == "USDC":
-                total = _f(bal.get("total"))
-                hold = _f(bal.get("hold"))
+                total = finite(bal.get("total"), 'spot.total')
+                hold = finite(bal.get("hold"), 'spot.hold')
+                if hold < 0 or total < 0 or hold > total + 1e-8:
+                    raise ValueError('inconsistent spot total/hold')
                 return {"total": total, "hold": hold, "free": max(0.0, total - hold)}
         return {"total": 0.0, "hold": 0.0, "free": 0.0}
 
@@ -110,10 +169,12 @@ class HyperliquidAccountClient:
         HL 单向净持仓:szi 符号即方向(>0 LONG / <0 SHORT),没有 positionSide。
         """
         st = state if state is not None else self.user_state()
+        if not isinstance(st, dict) or not isinstance(st.get('assetPositions'), list):
+            raise ValueError('missing assetPositions; unknown is not flat')
         out: List[Dict[str, Any]] = []
         for ap in st.get("assetPositions", []) or []:
             pos = ap.get("position") or {}
-            szi = _f(pos.get("szi"))
+            szi = finite(pos.get("szi"), 'szi')
             if szi == 0:
                 continue
             lev = pos.get("leverage") or {}
@@ -122,12 +183,12 @@ class HyperliquidAccountClient:
                 "symbol": pos.get("coin"),
                 "direction": "LONG" if szi > 0 else "SHORT",
                 "quantity": abs(szi),
-                "entry_price": _f(pos.get("entryPx")),
+                "entry_price": finite(pos.get("entryPx"), 'entryPx', positive=True),
                 "mark_price": 0.0,  # clearinghouseState 不带标记价;调用方用扫描价补
-                "unrealized_pnl": _f(pos.get("unrealizedPnl")),
+                "unrealized_pnl": finite(pos.get("unrealizedPnl"), 'unrealizedPnl'),
                 "leverage": int(_f(lev.get("value"), 0)),
                 "liquidation_price": _f(pos.get("liquidationPx")),
-                "notional_usdt": abs(_f(pos.get("positionValue"))),
+                "notional_usdt": finite(pos.get("positionValue"), 'positionValue', positive=True),
                 "margin_type": str(lev.get("type") or ""),
             })
         return out
@@ -179,6 +240,6 @@ class HyperliquidAccountClient:
         (free=0,退化为 perp_av)。
         """
         st = state if state is not None else self.user_state()
-        perp_av = _f((st.get("marginSummary") or {}).get("accountValue"))
+        perp_av = finite((st.get("marginSummary") or {}).get("accountValue"), 'accountValue')
         spot_free = self.spot_usdc(spot_state).get("free", 0.0)
         return perp_av + spot_free

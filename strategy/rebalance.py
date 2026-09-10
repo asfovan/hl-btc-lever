@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 from typing import Optional, Tuple
+import math
 
 
 def period_key(now_ms: int, reb_seconds: int) -> int:
@@ -44,6 +45,8 @@ def rebalance_order(
     band:当前实际杠杆落在 [L−band, L+band] 内则不调(抑制抖动);默认 0=有偏差就拉回。
     min_change_usd:调仓名义额小于此阈值则不调(避免碎单);默认 0。
     """
+    if not all(math.isfinite(v) for v in (current_notional, equity, price, leverage, band, min_change_usd)):
+        raise ValueError('nonfinite rebalance input')
     if equity <= 0.0 or price <= 0.0:
         return None
     target_notional = leverage * equity

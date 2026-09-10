@@ -33,7 +33,8 @@
 - [x] **A.1** `bot/state_store.py`:FsmState 加 `sl_oid` / `sl_trigger` / `sl_size`(Optional,旧文件缺键→None)
 - [x] **A.2** `exchange/hl_account.py`:加 `open_sl_triggers(symbol)`(基于 `open_orders()` 过滤 reduce-only sell SL trigger)
 - [x] **A.3** `bot/state_engine.py`:`_reconcile_sl_trigger`(LEVERED 补挂/重挂/纠漂移、FLAT 撤单、动作后重读真值、report_only 打印意图)
-- [x] **A.4** `place_trigger` 幂等:挂前重读去重(采纳已有 oid);place/cancel 失败不崩 tick;碎单跳过
+- [x] **A.4** 历史实现为挂前去重；2026-09-10 加固为挂后再次确认、精确市价保护、撤单后唯一性验收。
+  保护失败返回非零，不能再以“碎单”忽略真实剩仓；当前仅本地修复，见 `2026-09-10_audit_fixes.md`。
 - [x] **A.5** `bot/reporting.py`:LEVERED 卡片"续跌5%"→ `🛡续跌5%SL` + SL挂单状态行(就位 oid / ⚠️缺失 / report_only 将挂)
 - [x] **A.6** `tests/`:补挂/匹配采纳/孤儿清理/size漂移重挂(先挂新后撤旧)/FLAT撤单/成交吸收/拒单兜底/碎单/动作后重读 + report_only 卡片 — **66 passed**
 

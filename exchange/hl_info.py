@@ -19,6 +19,7 @@ Hyperliquid 与 Binance 的接口差异（详见 docs/hl-alpha-dev-plan.md 坑#6
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
@@ -395,6 +396,24 @@ class HyperliquidInfoClient:
             prev = open_ms
         return True
 
+    @staticmethod
+    def _valid_recent_rows(rows, interval_ms, current_open_ms, max_lag=1):
+        if not rows or interval_ms <= 0:
+            return False
+        try:
+            for row in rows:
+                ts = int(row[0])
+                prices = [float(v) for v in row[1:5]]
+                if (ts % interval_ms or ts > current_open_ms or len(prices) != 4
+                        or not all(math.isfinite(v) and v > 0 for v in prices)
+                        or prices[2] > min(prices[0], prices[3])
+                        or prices[1] < max(prices[0], prices[3])
+                        or prices[1] < prices[2]):
+                    return False
+            return 0 <= current_open_ms - int(rows[-1][0]) <= max_lag * interval_ms
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return False
+
     def _merge_klines(self, cached: List[List[Any]], fresh: List[List[Any]], limit: int) -> List[List[Any]]:
         by_open: Dict[int, List[Any]] = {}
         for row in cached + fresh:
@@ -461,7 +480,9 @@ class HyperliquidInfoClient:
         current_open_ms = (now_ms // interval_ms) * interval_ms if interval_ms > 0 else 0
 
         # 暖缓存 = 行数够 + 服务窗口无洞；带洞一律视为冷缓存全量重拉（自愈存量洞）。
-        warm = len(cached) >= limit and self._klines_contiguous(cached[-limit:], interval_ms)
+        warm = (len(cached) >= limit and self._klines_contiguous(cached[-limit:], interval_ms)
+                and self._valid_recent_rows(cached[-limit:], interval_ms, current_open_ms,
+                                            max_lag=HL_CANDLE_HISTORY_CAP))
         cached_latest_open = 0
         if warm:
             try:
@@ -484,7 +505,7 @@ class HyperliquidInfoClient:
             # 【防线3】失败回退只允许用无洞且末根足够新（落后 ≤2 个周期）的暖缓存；
             # 带洞或陈旧的缓存宁可抛错跳过该币，也不喂给指标层焊上实时价。
             fallback_fresh_enough = interval_ms <= 0 or (
-                current_open_ms - cached_latest_open <= 2 * interval_ms
+                0 <= current_open_ms - cached_latest_open <= interval_ms
             )
             if use_stale_cache_on_error and warm and fallback_fresh_enough:
                 return cached[-limit:]
@@ -496,7 +517,7 @@ class HyperliquidInfoClient:
         # 防线 3 一致:有足够新的暖缓存则用之,否则抛错跳过本 tick。
         if not self._klines_contiguous(merged, interval_ms):
             fallback_fresh_enough = interval_ms <= 0 or (
-                current_open_ms - cached_latest_open <= 2 * interval_ms
+                0 <= current_open_ms - cached_latest_open <= interval_ms
             )
             if use_stale_cache_on_error and warm and fallback_fresh_enough:
                 return cached[-limit:]
@@ -504,6 +525,8 @@ class HyperliquidInfoClient:
                 f"{symbol} {interval} klines non-contiguous after merge "
                 f"(server-side hole?); refusing to feed EMA/signal layer"
             )
+        if not self._valid_recent_rows(merged, interval_ms, current_open_ms):
+            raise RuntimeError(f'{symbol} {interval} klines stale/future/invalid; refusing signals')
         self._write_kline_cache(cache_path, symbol, interval, merged)
         return merged
 

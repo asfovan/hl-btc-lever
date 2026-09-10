@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from typing import Any, List, Optional, Sequence, Tuple
+import math
 
 from .scoring_common import ema, closes
 
@@ -32,13 +33,14 @@ def daily_ema21(daily_klines: Sequence[Sequence[Any]], period: int = 21,
     if not series:
         return None
     val = series[-1]
-    return val if val == val and val > 0 else None  # 排除 NaN/非正
+    return val if math.isfinite(val) and val > 0 else None
 
 
 def daily_ema21_series(
     daily_klines: Sequence[Sequence[Any]],
     period: int = 21,
     drop_forming: bool = True,
+    now_ms: Optional[int] = None,
 ) -> List[Tuple[int, float]]:
     """日线 EMA21 序列,时间戳为【可用时刻】= 日线 open + 1d。
 
@@ -47,7 +49,9 @@ def daily_ema21_series(
     base bar open_ms 对齐,避免日界附近把 `ema[i]` 误用于 `ema[i-1]`。
     """
     rows = list(daily_klines)
-    if drop_forming and rows:
+    if now_ms is not None:
+        rows = [r for r in rows if int(r[0]) + DAY_MS <= now_ms]
+    elif drop_forming and rows:
         rows = rows[:-1]
     if len(rows) < period:
         return []
@@ -60,7 +64,7 @@ def daily_ema21_series(
             open_ms = int(float(row[0]))
         except (TypeError, ValueError, IndexError):
             continue
-        if val == val and val > 0:
+        if math.isfinite(val) and val > 0:
             out.append((open_ms + DAY_MS, val))
     return out
 
@@ -83,9 +87,10 @@ def daily_ema21_pair(
     base_open_ms: Optional[int],
     period: int = 21,
     drop_forming: bool = True,
+    now_ms: Optional[int] = None,
 ) -> Tuple[Optional[float], Optional[float]]:
     """返回最后两根已收 base K 对齐的 (prev_ema21, current_ema21)。"""
-    series = daily_ema21_series(daily_klines, period=period, drop_forming=drop_forming)
+    series = daily_ema21_series(daily_klines, period=period, drop_forming=drop_forming, now_ms=now_ms)
     if not series:
         return None, None
     return _ema_at(series, prev_base_open_ms), _ema_at(series, base_open_ms)
