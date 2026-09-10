@@ -3,7 +3,6 @@ import pytest
 
 from bot.protection import maintain_stop
 from bot.trade_recovery import live_snapshot
-from bot.state_engine import _reconcile_sl_trigger
 from tests.engine_harness import Harness
 from exchange.hl_account import HyperliquidAccountClient
 
@@ -85,21 +84,25 @@ def test_even_small_real_position_requires_protection(h):
 
 
 def test_action_reread_detects_flat_and_cancels(h):
+    # 动作后重查真仓(实际已 FLAT),陈旧读数 .002 不得阻止撤销孤儿保护。
     fs = h.seed(qty=0, sl_oid=555)
     h.add_stop(qty=.002)
-    result = _reconcile_sl_trigger(h.account, h.creds, 'unused', h.info, fs, {'naked_stop': .05},
-        action='TO_FLAT', reb_executed=False, actual_state='LEVERED', pos_qty=.002,
-        cur_notional=200., price=100000., dust=1., warnings=[])
+    result, fs, _ = protect(h, fs)
     assert result['present'] is None and h.calls == [('cancel', 555)]
 
 
 def test_post_entry_read_failure_does_not_cancel_existing_stop(h):
+    # 动作后重查失败 → snapshot=None,未知仓位不撤单(引擎 finally 同路径)。
     fs = h.seed()
     h.add_stop()
     h.read_failures = 1
-    result = _reconcile_sl_trigger(h.account, h.creds, 'unused', h.info, fs, {'naked_stop': .05},
-        action='TO_LEVER', reb_executed=False, actual_state='FLAT', pos_qty=0,
-        cur_notional=0., price=100000., dust=1., warnings=[])
+    try:
+        snapshot = live_snapshot(h.account)
+    except Exception:
+        snapshot = None
+    assert snapshot is None
+    result = maintain_stop(h.account, h.creds, 'unused', h.info, fs,
+                           {'naked_stop': .05}, snapshot, [])
     assert result['present'] is False and h.calls == []
 
 

@@ -52,11 +52,6 @@ def _closed_bars(klines, now_ms=None, interval_ms=900_000):
     return int(closed[-2][0]), float(closed[-2][4]), int(closed[-1][0]), float(closed[-1][4])
 
 
-def _closed_closes(klines, now_ms=None):
-    _, prev, _, close = _closed_bars(klines, now_ms)
-    return prev, close
-
-
 def _cold_start_action(mode, actual_state, store_missing, close, daily_ema21):
     if not store_missing or actual_state != FLAT or not _positive(close):
         return None
@@ -131,19 +126,6 @@ def _execute(*args, **kwargs):
     if args[4] == HOLD and args[5] is None and args[6].pending_order is None:
         return ('无动作', kwargs['snapshot']) if 'snapshot' in kwargs else '无动作'
     return execute_order(*args, **kwargs)
-
-
-def _reconcile_sl_trigger(account, creds, base_url, info, fs, p, *, action, reb_executed,
-                          actual_state, pos_qty, cur_notional, price, dust, warnings):
-    """A failed post-trade GET must never fall back to old FLAT."""
-    snapshot = dict(state=actual_state, qty=pos_qty)
-    if action != HOLD or reb_executed:
-        try:
-            snapshot = live_snapshot(account)
-        except Exception as exc:
-            warnings.append(f'动作后真仓未知:{exc}')
-            snapshot = None
-    return maintain_stop(account, creds, base_url, info, fs, p, snapshot, warnings)
 
 
 def run_once(config_path='configs/config.yaml', execute=False):
